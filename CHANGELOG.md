@@ -4,6 +4,8 @@ All notable changes to VARUS are documented in this file.
 
 ## [Unreleased]
 
+## [2.2.0] -- 2026-12-02
+
 ### Added (introns shorter than 20 bp: `--aligner rustar`, `--min-intron-len`)
 
 - Species such as *Stentor coeruleus* have introns of 15 and 16 bp. A run
