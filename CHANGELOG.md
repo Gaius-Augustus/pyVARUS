@@ -4,6 +4,28 @@ All notable changes to VARUS are documented in this file.
 
 ## [Unreleased]
 
+### Fixed (Nextflow pipeline)
+
+- `nextflow run nextflow/main.nf` without `--varus_logan true` stopped
+  with `Process VARUS_RUN input file name collision` (`Runlist.tsv`). Since
+  the Logan pre-screen is off by default, `VARUS_RUN` received the runlist
+  twice under one name. The second copy is now staged in its own directory.
+- Nextflow 25.10 stopped after the first task with `No such property:
+  species`. The `publishDir` directives now give their closure as `path:`.
+- Nextflow 26.04 did not compile the scripts (`Statements cannot be mixed
+  with script declarations`, and a cast written as `(long) x`). The check
+  for `--species_csv` is now inside the workflow, and the cast is written
+  `x as long`.
+- A wrong `--varus_aligner` or `--varus_min_intron_len` is reported before
+  the first task starts; so far the error came from `VARUS_INDEX`, after
+  the runlist had been fetched.
+- `main.nf` no longer warns about undefined parameters (`ncbi_email`,
+  `ncbi_api_key`).
+
+Checked with Nextflow 25.04.6, 25.10.0 and 26.04.6: stub runs for HISAT2,
+rustar, `--longreads` and `--varus_logan true`, and runs of the real
+processes on simulated reads for HISAT2 and rustar.
+
 ## [2.2.0] -- 2026-12-02
 
 ### Added (introns shorter than 20 bp: `--aligner rustar`, `--min-intron-len`)

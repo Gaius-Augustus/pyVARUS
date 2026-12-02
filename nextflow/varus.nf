@@ -50,12 +50,12 @@ def checkAligner() {
         error "varus_min_intron_len ${minIntron}: HISAT2 cannot align introns shorter than 20 bp; set varus_aligner = 'rustar'"
 }
 def indexPrefix() { params.longreads ? 'mm2idx' : (useRustar() ? 'rustaridx' : 'hisatidx') }
-def memGb(double gb, int attempt) { "${(long) Math.ceil(gb * attempt)} GB" }
-def hours(double h, int attempt) { "${(long) Math.ceil(h * attempt)}h" }
+def memGb(double gb, int attempt) { "${Math.ceil(gb * attempt) as long} GB" }
+def hours(double h, int attempt) { "${Math.ceil(h * attempt) as long}h" }
 
 process VARUS_RUNLIST {
     tag { species }
-    publishDir { "${params.outdir}/${species.replaceAll(' ', '_')}/varus" }, mode: 'copy', overwrite: true
+    publishDir path: { "${params.outdir}/${species.replaceAll(' ', '_')}/varus" }, mode: 'copy', overwrite: true
     cpus 1
 
     input:
@@ -89,7 +89,7 @@ process VARUS_RUNLIST {
 
 process VARUS_INDEX {
     tag { species }
-    publishDir { "${params.outdir}/${species.replaceAll(' ', '_')}/varus" }, mode: 'copy', overwrite: true
+    publishDir path: { "${params.outdir}/${species.replaceAll(' ', '_')}/varus" }, mode: 'copy', overwrite: true
     cpus { params.varus_index_cpus ?: 8 }
     // minimap2 (--longreads) builds parts of <= 8 Gbp; hisat2-build all at once;
     // rustar 10 bytes per base
@@ -133,7 +133,7 @@ process VARUS_LOGAN {
     // run's Logan contigs (public S3, no credentials) to the genome, drop
     // foreign runs, rank the rest by tile coverage and seed the splice-site DB.
     tag { species }
-    publishDir { "${params.outdir}/${species.replaceAll(' ', '_')}/varus" }, mode: 'copy', overwrite: true
+    publishDir path: { "${params.outdir}/${species.replaceAll(' ', '_')}/varus" }, mode: 'copy', overwrite: true
     cpus { params.varus_logan_cpus ?: 8 }
     // enough to build the minimap2 index in one part (~8 bytes/base, the
     // fast mode; `varus logan` falls back to 8 Gbp parts in less memory)
@@ -197,7 +197,7 @@ process VARUS_LOGAN {
 
 process VARUS_RUN {
     tag { species }
-    publishDir { "${params.outdir}/${species.replaceAll(' ', '_')}/varus" }, mode: 'copy', overwrite: true
+    publishDir path: { "${params.outdir}/${species.replaceAll(' ', '_')}/varus" }, mode: 'copy', overwrite: true
     cpus { params.varus_run_cpus ?: 16 }
     // aligner index (HISAT2 ~1.8 x the FASTA; minimap2 one part of <= 8 Gbp;
     // rustar 30 x while it inserts junctions) plus samtools sort buffers and
@@ -205,8 +205,12 @@ process VARUS_RUN {
     memory { memGb(Math.max(24.0, (params.longreads ? 4 * Math.min(genomeGb(genome), 8.0) : (useRustar() ? 32 : 2) * genomeGb(genome)) + 16), task.attempt) }
 
     input:
+        // logan_runlist is staged in its own directory: without the
+        // pre-screen it is the same Runlist.tsv as `runlist`, and two inputs
+        // of one name collide
         tuple val(species), path(genome), path(runlist),
-              path(index_dir), path(logan_dir), path(logan_runlist), val(extra)
+              path(index_dir), path(logan_dir),
+              path(logan_runlist, stageAs: 'logan_runlist/*'), val(extra)
 
     output:
         // what Paludamentum reads (rnaseq_varus / isoseq_varus: this directory)

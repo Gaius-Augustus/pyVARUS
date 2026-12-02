@@ -18,13 +18,11 @@
 
 nextflow.enable.dsl = 2
 
-include { VARUS_RUNLIST; VARUS_INDEX; VARUS_LOGAN; VARUS_RUN } from './varus.nf'
-
 
 // ---------------------------- params ----------------------------
 
-params.species_csv          = params.species_csv          ?: null
-params.outdir               = params.outdir               ?: 'results'
+params.species_csv          = params.containsKey('species_csv') ? params.species_csv : null
+params.outdir               = params.containsKey('outdir') && params.outdir ? params.outdir : 'results'
 
 // VARUS run-time hyperparameters (all optional)
 params.varus_max_batches    = (params.containsKey('varus_max_batches')   && params.varus_max_batches   != null ? params.varus_max_batches   : 1000) as int
@@ -68,20 +66,24 @@ params.varus_min_intron_len = (params.containsKey('varus_min_intron_len') ? para
 // Keep it to combine a short- and a long-read run with `varus assemble`.
 params.varus_keep_bam       = (params.containsKey('varus_keep_bam') ? params.varus_keep_bam : false) as boolean
 
-params.ncbi_email           = params.ncbi_email   ?: null
-params.ncbi_api_key         = params.ncbi_api_key ?: null
+params.ncbi_email           = params.containsKey('ncbi_email')   ? params.ncbi_email   : null
+params.ncbi_api_key         = params.containsKey('ncbi_api_key') ? params.ncbi_api_key : null
 
 
-def die(msg) { log.error msg; System.exit(1) }
-
-if (!params.species_csv) die("Missing --species_csv")
+// After the parameters: a module sees the parameters defined before its include.
+include { VARUS_RUNLIST; VARUS_INDEX; VARUS_LOGAN; VARUS_RUN; checkAligner } from './varus.nf'
 
 
 // ---------------------------- workflow ----------------------------
 
 workflow {
 
-    ch_input = Channel.fromPath(params.species_csv, checkIfExists: true)
+    if (!params.species_csv) error "Missing --species_csv"
+    // before any task starts; VARUS_INDEX and VARUS_RUN check again for
+    // workflows that include the module without this file
+    checkAligner()
+
+    ch_input = channel.fromPath(params.species_csv, checkIfExists: true)
         .splitCsv(header: true)
         .map { row -> tuple(row.species, file(row.genome), [:]) }
         // (species, genome_path, extra) — `extra` is a placeholder so callers
@@ -97,5 +99,5 @@ workflow {
             tuple(species, genome, runlist, index_dir, file("$projectDir/NO_LOGAN", type: 'dir'), runlist, extra)
         }
     }
-    assembly_out = VARUS_RUN(logan_out).assembly
+    VARUS_RUN(logan_out)
 }
