@@ -6,12 +6,14 @@
     One row per batch in the BAM: SRA run, spot range, paired flag, aligner
     preset, the version of the splice-site DB the batch was aligned with and
     the aligner's thread count (HISAT2 places some reads differently with a
-    different ``-p``). The header records the varus and tool versions, the genome's MD5
-    and the command line.
+    different ``-p``). The header records the varus and tool versions, the
+    short-read aligner (``hisat2`` or ``rustar``), ``--min-intron-len``, the
+    genome's MD5 and the command line.
 
 ``VARUS.splicedb.log.gz``
-    Every change of the aligner's splice-site DB (``intronDB.splice_sites``
-    or ``intronDB.junc.bed``) as ``version<TAB>+|-<TAB>line``. The DB grows
+    Every change of the aligner's splice-site DB (``intronDB.splice_sites``,
+    ``intronDB.sjdb.tsv`` or ``intronDB.junc.bed``) as
+    ``version<TAB>+|-<TAB>line``. The DB grows
     while VARUS runs and each batch is aligned against the DB of that
     moment, so the final ``introns.gff`` cannot stand in for it.
 
@@ -73,6 +75,34 @@ def tool_version(exe: str) -> str:
     return "unknown"
 
 
+def aligner_version(aligner: str) -> str:
+    """Version of ``aligner`` (hisat2, rustar, minimap2) for the manifest.
+
+    rustar-aligner prints its version and, on a second line, the commit it
+    was built from (``32fbbc1 - linux/x86-64 (baseline) - built ...``).
+    Upstream has no versioned releases, so the commit is part of the
+    version: ``rustar-aligner 0.2.0 (32fbbc1)``.
+    """
+    from varus.align import ALIGNER_EXE
+
+    exe = ALIGNER_EXE.get(aligner, aligner)
+    if aligner != "rustar":
+        return tool_version(exe)
+    path = shutil.which(exe)
+    if path is None:
+        return "not found"
+    try:
+        p = subprocess.run([path, "--version"], capture_output=True, text=True,
+                           errors="replace", timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    lines = [ln.strip() for ln in (p.stdout + "\n" + p.stderr).splitlines() if ln.strip()]
+    if not lines:
+        return "unknown"
+    commit = lines[1].split()[0] if len(lines) > 1 else ""
+    return f"{lines[0]} ({commit})" if commit else lines[0]
+
+
 # ---------------------------------------------------------------------------
 # Splice-DB change log
 # ---------------------------------------------------------------------------
@@ -80,7 +110,8 @@ def tool_version(exe: str) -> str:
 def _db_line_key(line: str) -> tuple:
     """Sort key of a splice-DB line: chrom, then numeric start and end.
 
-    Both writers (:func:`varus.strand.write_hisat2_splice_sites` and
+    The writers (:func:`varus.strand.write_hisat2_splice_sites`,
+    :func:`varus.strand.write_star_sjdb` and
     :func:`varus.strand.write_minimap2_junc_bed`) emit lines in this order.
     """
     f = line.split("\t")

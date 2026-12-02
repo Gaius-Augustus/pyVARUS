@@ -1,12 +1,14 @@
 """``CITATIONS.md``: what to cite for one pyVARUS run.
 
 ``varus run``, ``varus replay`` and ``varus assemble`` write it next to their
-output. It lists only what that run used: HISAT2 or minimap2, StringTie,
-Logan when the pre-screen was used, Nextflow when
-the pipeline started the run.
+output. It lists only what that run used: HISAT2, rustar (with STAR, whose
+algorithm it implements) or minimap2, StringTie, Logan when the pre-screen
+was used, Nextflow when the pipeline started the run.
 
 Every entry of ``REFERENCES`` was checked against the Crossref record of its
-DOI (2026-10-04). Add an entry only after checking it the same way.
+DOI (2026-10-04; STAR 2026-12-02). Add an entry only after checking it the
+same way. rustar-aligner has no publication: its entry is the software
+itself (author and title from its ``Cargo.toml``), with a URL instead of a DOI.
 """
 
 from __future__ import annotations
@@ -27,7 +29,8 @@ REPO_URL = "https://github.com/Gaius-Augustus/pyVARUS"
 EXTRA_ENV = "VARUS_CITE_EXTRA"
 
 # key -> label, authors (family, given), title, journal, year, volume, issue,
-# pages, doi. `journal` "bioRxiv" marks a preprint (no volume/pages).
+# pages, doi. `journal` "bioRxiv" marks a preprint (no volume/pages). Software
+# without a publication has `url` and an empty journal and doi.
 REFERENCES = {
     "varus": {
         "label": "VARUS",
@@ -53,6 +56,24 @@ REFERENCES = {
         "title": "Graph-based genome alignment and genotyping with HISAT2 and HISAT-genotype",
         "journal": "Nature Biotechnology", "year": 2019, "volume": "37", "issue": "8",
         "pages": "907-915", "doi": "10.1038/s41587-019-0201-4",
+    },
+    "rustar": {
+        "label": "rustar",
+        "authors": [("Ferguson", "James")],
+        "title": "rustar-aligner: a Rust reimplementation of STAR (Spliced Transcripts "
+                 "Alignment to a Reference), the RNA-seq aligner",
+        "journal": "", "year": 2026, "volume": "", "issue": "", "pages": "", "doi": "",
+        "url": "https://github.com/scverse/rustar-aligner",
+    },
+    "star": {
+        "label": "STAR",
+        "authors": [("Dobin", "Alexander"), ("Davis", "Carrie A."), ("Schlesinger", "Felix"),
+                    ("Drenkow", "Jorg"), ("Zaleski", "Chris"), ("Jha", "Sonali"),
+                    ("Batut", "Philippe"), ("Chaisson", "Mark"),
+                    ("Gingeras", "Thomas R.")],
+        "title": "STAR: ultrafast universal RNA-seq aligner",
+        "journal": "Bioinformatics", "year": 2013, "volume": "29", "issue": "1",
+        "pages": "15-21", "doi": "10.1093/bioinformatics/bts635",
     },
     "minimap2": {
         "label": "minimap2",
@@ -117,11 +138,15 @@ _MAX_AUTHORS = 11
 
 
 def citation_keys(*, mode: str, logan: bool = False, assembled: bool = True,
-                  extra: Iterable[str] = ()) -> List[str]:
-    """Keys of ``REFERENCES`` for a run in ``mode`` (shortreads, longreads, mixed)."""
+                  extra: Iterable[str] = (), aligner: str = "hisat2") -> List[str]:
+    """Keys of ``REFERENCES`` for a run in ``mode`` (shortreads, longreads, mixed).
+
+    ``aligner`` is the short-read aligner (hisat2 or rustar); rustar is
+    cited together with STAR.
+    """
     keys = {"varus", "sra", "samtools"}
     if mode in ("shortreads", "mixed"):
-        keys.add("hisat2")
+        keys.update(("rustar", "star") if aligner == "rustar" else ("hisat2",))
     if mode in ("longreads", "mixed"):
         keys.add("minimap2")
     if assembled:
@@ -151,6 +176,8 @@ def format_reference(key: str) -> str:
     if len(shown) < len(authors):
         names += ", et al."
     title = r["title"].rstrip(".")
+    if not r["doi"]:
+        return f"- **{r['label']}:** {names} ({r['year']}). {title}. Software, {r['url']}"
     if r["volume"]:
         where = f"*{r['journal']}*, {r['volume']}({r['issue']}):{r['pages'].replace('-', '–')}."
     else:
@@ -166,16 +193,18 @@ def format_bibtex(key: str) -> str:
               ("journal", r["journal"]), ("year", str(r["year"])),
               ("volume", r["volume"]), ("number", r["issue"]),
               ("pages", r["pages"].replace("-", "--")), ("doi", r["doi"]),
-              ("url", f"https://doi.org/{r['doi']}")]
+              ("url", f"https://doi.org/{r['doi']}" if r["doi"] else r["url"])]
     body = ",\n".join(f"  {k} = {{{v}}}" for k, v in fields if v)
-    return f"@article{{{key}_{r['year']},\n{body}\n}}"
+    kind = "article" if r["doi"] else "software"
+    return f"@{kind}{{{key}_{r['year']},\n{body}\n}}"
 
 
 def write_citations(outdir: Path, *, mode: str, logan: bool = False,
                     assembled: bool = True, extra: Iterable[str] = (),
-                    subcommand: str = "run") -> None:
+                    subcommand: str = "run", aligner: str = "hisat2") -> None:
     """Write ``CITATIONS.md`` to ``outdir``; a failure is logged, not raised."""
-    keys = citation_keys(mode=mode, logan=logan, assembled=assembled, extra=extra)
+    keys = citation_keys(mode=mode, logan=logan, assembled=assembled, extra=extra,
+                         aligner=aligner)
     lines = [
         "# What to cite",
         "",

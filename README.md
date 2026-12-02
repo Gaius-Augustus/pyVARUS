@@ -51,6 +51,8 @@ provided for batch processing of multiple species.
 The container contains pyVARUS and all required dependencies, so nothing
 else needs to be installed: HISAT2 (Kim et al., 2019,
 [DOI:10.1038/s41587-019-0201-4](https://doi.org/10.1038/s41587-019-0201-4)),
+[rustar-aligner](https://github.com/scverse/rustar-aligner) 0.2.0 (for
+`--aligner rustar`),
 minimap2 (Li, 2018,
 [DOI:10.1093/bioinformatics/bty191](https://doi.org/10.1093/bioinformatics/bty191)),
 SAMtools (Danecek et al., 2021,
@@ -117,6 +119,10 @@ pip install -e ".[align]"   # add ',dev' for the test suite
 varus --help
 ```
 
+`rustar-aligner` (only for `--aligner rustar`) has no conda package;
+[`docs/manual_install.md`](docs/manual_install.md) says how to install it.
+The container includes it.
+
 ### Disable the NCBI cache
 
 Whichever way you install, disable the sra-toolkit cache once so batch
@@ -163,13 +169,13 @@ runs by their Logan contigs, see
 | `VARUS.bam` | merged coordinate-sorted alignment of all sampled batches (aligned reads only); deleted after the assembly unless `--keep-bam` |
 | `stringtie.gtf` | StringTie 3.0.3 assembly of `VARUS.bam` (`-L` for `--longreads`), as Paludamentum makes it |
 | `hints.gff` | stranded intron hints of `VARUS.bam`, as `bam2hints --intronsonly` + `filterIntronsFindStrand.pl --score` write them |
-| `introns.gff` | cumulative spliced-junction hints (strand `.`; the strand-resolved set feeds `intronDB.splice_sites`) |
+| `introns.gff` | cumulative spliced-junction hints (strand `.`; the strand-resolved set feeds the aligner's splice-site DB: `intronDB.splice_sites` for HISAT2, `intronDB.sjdb.tsv` for rustar, `intronDB.junc.bed` for minimap2) |
 | `Coverage.csv` | UMR count per 5 kb tile |
 | `RunStatistics.csv` | per-run summary (downloads, UMR%, bad-quality flag) |
 | `BatchTimings.tsv` | per-batch wall time by phase (download, align, scan, DB, estimator) |
-| **`VARUS.manifest.tsv`** | **archive this:** every batch in `VARUS.bam` (SRA run, spot range, splice-DB version, aligner threads), tool versions, genome MD5, command line |
+| **`VARUS.manifest.tsv`** | **archive this:** every batch in `VARUS.bam` (SRA run, spot range, splice-DB version, aligner threads), the aligner and `--min-intron-len`, tool versions, genome MD5, command line |
 | **`VARUS.splicedb.log.gz`** | **archive this:** every version of the aligner's splice-site DB |
-| `CITATIONS.md` | what to cite for this run: the references of the tools and data it used (HISAT2 or minimap2, StringTie, Logan with `--logan`), each with its DOI, and the same as BibTeX. `varus replay` and `varus assemble` write it as well |
+| `CITATIONS.md` | what to cite for this run: the references of the tools and data it used (HISAT2, rustar with STAR, or minimap2; StringTie; Logan with `--logan`), each with its DOI, and the same as BibTeX. `varus replay` and `varus assemble` write it as well |
 
 ### Assembly for Paludamentum (`stringtie.gtf`, `hints.gff`)
 
@@ -239,13 +245,15 @@ about 1 % of the records of a 50 000-pair batch differ between `-p 13` and
 `-p 15`). So replay uses the thread count from the manifest, whatever
 `--threads` says; `--threads` only sets sorting and merging. No sampling happens; the read set is fixed by
 the manifest. For a `--longreads` run, pass the minimap2 `.mmi` from `varus
-index --longreads` as `--index`.
+index --longreads` as `--index`; for a run with `--aligner rustar`, the
+directory from `varus index --aligner rustar`. The aligner and
+`--min-intron-len` are taken from the manifest.
 
 What to expect:
 
 - **Same alignments** if you use the aligner version recorded in the manifest
   (`#aligner_version=`). `varus replay` warns when the aligner or samtools
-  version differs; a different HISAT2 or minimap2 version can place some reads
+  version differs; a different HISAT2, rustar or minimap2 version can place some reads
   differently. Replaying with the same pyVARUS container image tag as the
   original run keeps all tool versions the same. Records with equal
   coordinates may come out in a different order.
@@ -280,6 +288,8 @@ the expert options below.
 | `--max-batches` | 1000 | hard upper bound on download iterations |
 | `--seed` | random | random seed for a reproducible run order |
 | `--longreads` | off | align with minimap2 (long-read RNA-seq); see [below](#long-read-rna-seq---longreads) |
+| `--aligner` | `hisat2` | short-read aligner: `hisat2` or `rustar`; `--index` must be an index of the same aligner; see [Species with very short introns](#species-with-very-short-introns---aligner-rustar---min-intron-len) |
+| `--min-intron-len N` | aligner's own | shortest intron in bp, for the aligner and for `hints.gff`; below 20 it needs `--aligner rustar`; see [Species with very short introns](#species-with-very-short-introns---aligner-rustar---min-intron-len) |
 | `--logan` | off | run the Logan pre-screen first (see [below](#logan-pre-screen-varus-logan)) |
 | `--keep-bam` | off | keep `VARUS.bam`; by default it is deleted once `stringtie.gtf` and `hints.gff` are written (see [Assembly for Paludamentum](#assembly-for-paludamentum-stringtiegtf-hintsgff)) |
 
@@ -487,6 +497,109 @@ Differences vs the HISAT2 path:
 - The uniqueness % is computed by scanning the BAM (primary, MAPQ >= `--min-mapq`),
   not parsed from a HISAT2-specific log file.
 
+### Species with very short introns (`--aligner rustar`, `--min-intron-len`)
+
+*Stentor coeruleus* has introns of 15 and 16 bp. A default run finds none
+of them, for three reasons:
+
+- HISAT2 does not align introns shorter than 20 bp and refuses a lower
+  `--min-intronlen`.
+- rustar, like STAR, aligns a gap shorter than 21 bp as a deletion unless
+  told otherwise.
+- `hints.gff` follows the rules of `bam2hints`: an intron is at least 32 bp
+  long, and a read with a gap of 15 to 31 bp is left out altogether.
+
+Two options of `varus run` change this:
+
+- `--aligner rustar` aligns the short reads with
+  [rustar-aligner](https://github.com/scverse/rustar-aligner), a Rust
+  reimplementation of STAR (Dobin et al., 2013), instead of HISAT2. It needs
+  its own index, from `varus index --aligner rustar`.
+- `--min-intron-len N` sets the shortest intron. It is passed to the aligner
+  (HISAT2 `--min-intronlen`, rustar `--alignIntronMin`) and to the hint
+  extraction: `hints.gff` then reports introns from `N` bp on and treats
+  only shorter gaps (at most 14 bp) as deletions. Below 20 it needs
+  `--aligner rustar`. From 20 to 31 it also works with HISAT2, whose
+  alignments already contain such introns, but the default `hints.gff`
+  does not.
+
+```sh
+# 1. Runlist as usual
+varus runlist "Stentor coeruleus" --outdir Sc/ --email you@host
+
+# 2. Build a rustar index (a directory) instead of a HISAT2 index
+varus index   genome.fa --outdir Sc/genome/ --threads 8 --aligner rustar
+
+# 3. Run with rustar and the shortest intron of the species
+varus run     "Stentor coeruleus" genome.fa             \
+              --runlist Sc/Runlist.tsv                  \
+              --index   Sc/genome/rustaridx             \
+              --aligner rustar --min-intron-len 15      \
+              --max-batches 1000 --threads 8 --outdir Sc/
+```
+
+Set `--min-intron-len` to the shortest intron you expect, not lower: every
+gap of that length or more is aligned as an intron, and only the splice-site
+filter (GT-AG, GC-AG, AT-AC) separates real deletions from introns in
+`hints.gff`. StringTie needs no option; it assembles the introns that the
+aligner wrote.
+
+Measured on simulated data (2026-12-02; a 2 Mbp genome with 1,195 introns
+of 15 and 16 bp in 400 genes, 100,000 pairs of 100 bp reads sampled in 10
+batches; rustar-aligner 0.2.0, HISAT2 2.2.3, StringTie 3.0.3):
+
+| | true introns in `hints.gff` | other introns in `hints.gff` | true introns in `stringtie.gtf` |
+|---|---|---|---|
+| `--aligner rustar --min-intron-len 15` | 1,193 of 1,195 | 36 | 1,193 of 1,195 |
+| default (HISAT2) | 0 | 74 | 0 |
+
+The same simulation at a larger scale (an 80 Mbp genome with 48,092
+introns, two libraries of 500,000 pairs, `--threads 8`): VARUS stopped
+sampling after 8 batches of 50,000 pairs. `hints.gff` then had 46,482 of the
+true introns and 134 others, `stringtie.gtf` 46,117 and 1. The run took
+136 s, of which the three junction insertions took 24, 28 and 42 s; the
+index took 91 s to build. Peak memory was 2.4 GB.
+
+These are simulated reads; no gene prediction benchmark on a real genome
+has been done with rustar yet. HISAT2 remains the default.
+
+What differs from the HISAT2 path:
+
+- rustar needs more memory. It keeps the genome and its suffix array in
+  memory: about 10 bytes per genome base to index and to align, and about
+  30 while known junctions are inserted (0.8 GB, 1.0 GB and 2.4 GB on an
+  80 Mbp genome).
+  Larger genomes were not measured. `varus index` logs the estimate and
+  warns if the memory is not available.
+- The splice-site feedback is coarser. HISAT2 reads the known junctions
+  from a file for every batch. rustar has to insert them into its index,
+  which takes about 1 ms per junction (50 s for 48,000 junctions on the 80 Mbp genome,
+  against 4 s to align a batch of 50,000 read pairs). pyVARUS therefore
+  saves the index with the junctions inserted and reuses it, and writes a
+  new version of the splice-site DB (`intronDB.sjdb.tsv`) only when the DB
+  has grown by 20 % since the last one. The saved index is in
+  `<outdir>/rustar_sjdb/` while the run lasts (one copy, about the size of
+  the index). On the 80 Mbp genome the feedback raised the spliced reads of
+  a batch by 13 %.
+- rustar reads FASTQ only, so each FASTA batch is converted before it is
+  aligned; the qualities are placeholders and are not written to the BAM.
+  Reads with a non-canonical junction are left out
+  (`--outSAMstrandField intronMotif`, which also adds the `XS` strand tag
+  that StringTie needs).
+- The manifest records the aligner and `--min-intron-len`; `varus replay`
+  takes both from there and needs the rustar index as
+  `--index`. In the test above the replayed BAM and `hints.gff` were
+  identical to the original ones. rustar gave the same alignments with 3
+  and with 8 threads.
+- The Logan pre-screen works as before, but it aligns contigs with
+  minimap2, which writes a gap of 15 bp as a deletion, so Logan seeds no
+  short introns.
+- `--aligner` is for short reads only. With `--longreads`,
+  `--min-intron-len` changes `hints.gff` alone, because minimap2 has no
+  such option.
+- `varus assemble` reads `--min-intron-len` from the manifest next to the
+  BAM, and takes its own `--min-intron-len` to override it.
+
 ### Sampling from local FASTQ files (`--fastq`)
 
 Libraries you have sequenced yourself take part in the online sampling like
@@ -569,6 +682,8 @@ pipeline runs `VARUS_RUNLIST`, `VARUS_INDEX`, `VARUS_LOGAN` (only with
 | `--varus_index_cpus` | 8 | CPUs for `VARUS_INDEX` |
 | `--varus_run_cpus` | 16 | CPUs for `VARUS_RUN` |
 | `--longreads` | false | switch to minimap2 + restrict the SRA query to PacBio/ONT only (preset auto-selected per run); without it those platforms are excluded |
+| `--varus_aligner` | `hisat2` | short-read aligner, `hisat2` or `rustar` (`varus index` and `varus run --aligner`); see [Species with very short introns](#species-with-very-short-introns---aligner-rustar---min-intron-len) |
+| `--varus_min_intron_len` | -- | passed to `varus run --min-intron-len`; below 20 it needs `--varus_aligner rustar` |
 | `--varus_keep_bam` | false | keep and publish `VARUS.bam` (`varus run --keep-bam`); by default `varus run` deletes it after the assembly. Keep it to combine a short- and a long-read run with `varus assemble` |
 
 `VARUS_RUN` publishes `stringtie.gtf` and `hints.gff` (the Paludamentum
@@ -616,6 +731,15 @@ in its output directory.
   Graph-based genome alignment and genotyping with HISAT2 and HISAT-genotype.
   *Nature Biotechnology*, 37(8):907–915.
   [DOI:10.1038/s41587-019-0201-4](https://doi.org/10.1038/s41587-019-0201-4).
+- **rustar** (only with `--aligner rustar`): Ferguson J. (2026).
+  rustar-aligner: a Rust reimplementation of STAR (Spliced Transcripts
+  Alignment to a Reference), the RNA-seq aligner. Software,
+  https://github.com/scverse/rustar-aligner.
+- **STAR** (only with `--aligner rustar`, whose algorithm rustar
+  implements): Dobin A., Davis C. A., Schlesinger F., Drenkow J., Zaleski C.,
+  Jha S., Batut P., Chaisson M., Gingeras T. R. (2013). STAR: ultrafast
+  universal RNA-seq aligner. *Bioinformatics*, 29(1):15–21.
+  [DOI:10.1093/bioinformatics/bts635](https://doi.org/10.1093/bioinformatics/bts635).
 - **minimap2:** Li H. (2018). Minimap2: pairwise alignment for nucleotide
   sequences. *Bioinformatics*, 34(18):3094–3100.
   [DOI:10.1093/bioinformatics/bty191](https://doi.org/10.1093/bioinformatics/bty191).

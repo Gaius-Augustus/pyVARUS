@@ -53,8 +53,12 @@ from varus.citations import write_citations
 from varus.align import (
     align_batch_hisat2,
     align_batch_minimap2,
+    align_batch_rustar,
     count_minimap2_quality,
     parse_hisat2_log,
+    parse_star_log,
+    prune_sjdb_indexes,
+    sjdb_index_dir,
     preset_for_platform,
     reserve_threads,
 )
@@ -74,6 +78,7 @@ from varus.provenance import (
     SPLICE_LOG_NAME,
     FORMAT_VERSION,
     SpliceDBLog,
+    aligner_version,
     file_md5,
     now_iso,
     tool_version,
@@ -85,6 +90,7 @@ from varus.strand import (
     assign_strand,
     write_hisat2_splice_sites,
     write_minimap2_junc_bed,
+    write_star_sjdb,
 )
 from varus.tiles import BAMStats, scan_batch_bam, scan_batch_bam_parallel
 
@@ -113,6 +119,16 @@ def auto_scan_workers(threads: int) -> int:
     return n if n >= 2 else 0
 
 
+# rustar inserts the splice-site DB into its index, about 1 ms per junction
+# (50 s for 48 000 junctions on an 80 Mbp genome; a 50 000-spot batch aligns
+# in 4 s). The inserted index is saved and reused, and a new DB version is
+# written only when the DB has grown by this factor. The insertions then
+# add up to about 6 times the last one, and the DB a batch is aligned with
+# holds at least 1/1.2 of the junctions known at that time.
+RUSTAR_DB_GROWTH = 1.2
+RUSTAR_SJDB_DIR = "rustar_sjdb"
+
+
 def _sort_threads(align_threads: int) -> int:
     """``samtools sort -@`` for one batch: it sorts after the aligner has
     finished, and a 50 000-spot batch gains nothing beyond a few threads."""
@@ -127,7 +143,9 @@ def _sort_threads(align_threads: int) -> int:
 class VARUSConfig:
     """All controller parameters in one place."""
     genome: Path
-    index_prefix: Path        # hisat2 index prefix (e.g. genome/hisatidx)
+    # hisat2 index prefix (e.g. genome/hisatidx), rustar index directory
+    # (genome/rustaridx) or minimap2 .mmi file
+    index_prefix: Path
     outdir: Path
     # Binomial species name from the CLI. Informational (logged at start);
     # the runs come from the runlist.
@@ -219,6 +237,15 @@ class VARUSConfig:
     # minimap2 preset is chosen per run from the platform column of
     # Runlist.tsv (PACBIO_SMRT -> 'pacbio', OXFORD_NANOPORE -> 'ont').
     longreads: bool = False
+    # Short-read aligner: "hisat2" or "rustar" (rustar-aligner, the STAR
+    # algorithm), which aligns introns shorter than HISAT2's 20 bp. Ignored
+    # with longreads.
+    aligner: str = "hisat2"
+    # Shortest intron: passed to the short-read aligner (HISAT2
+    # --min-intronlen, rustar --alignIntronMin) and to the hint extraction
+    # (hints.gff). None = the defaults of each: HISAT2 20, rustar 21,
+    # hints 32 (bam2hints).
+    min_intron_len: Optional[int] = None
     # Uniqueness MAPQ threshold for the quality gate. HISAT2 unique-mappers
     # all carry MAPQ=60, so this gate is effectively a no-op there; minimap2
     # emits a wider distribution, where MAPQ ≥ 1 excludes only ambiguous reads.
@@ -476,15 +503,20 @@ class Controller:
         self._db_new_keys = 0
         self._db_batches_since_write = 0
         self._db_written = False
+        self._db_n_written = 0     # junctions in the DB file
 
         self.config.outdir.mkdir(parents=True, exist_ok=True)
-        self._splice_db_path = config.outdir / (
-            "intronDB.junc.bed" if config.longreads else "intronDB.splice_sites"
-        )
+        self._rustar = config.aligner == "rustar" and not config.longreads
+        db_name, db_fmt = (
+            ("intronDB.junc.bed", "bed12") if config.longreads
+            else ("intronDB.sjdb.tsv", "sjdb") if self._rustar
+            else ("intronDB.splice_sites", "hisat2"))
+        self._splice_db_path = config.outdir / db_name
+        # rustar: the index with the current DB version inserted (one at a time)
+        self._sjdb_root = config.outdir / RUSTAR_SJDB_DIR
         self._timings_path = config.outdir / "BatchTimings.tsv"
         # Provenance: every DB version and every batch in the BAM.
-        self._splice_log = SpliceDBLog(
-            config.outdir / SPLICE_LOG_NAME, "bed12" if config.longreads else "hisat2")
+        self._splice_log = SpliceDBLog(config.outdir / SPLICE_LOG_NAME, db_fmt)
         self._db_version = 0
         self._manifest_rows: List[dict] = []
         self._assembly: Dict[str, str] = {}   # manifest keys of stringtie.gtf / hints.gff
@@ -647,7 +679,10 @@ class Controller:
                 self.cumulative_introns = self.cumulative_introns.merge(seeded)
             log.info("Logan seed: %d stranded introns (%d cached)", len(seeded), n_pre)
             self._db_new_keys = len(seeded)
-        src = getattr(logan, "junc_bed" if self.config.longreads else "splice_sites", None)
+        # rustar: `varus logan` writes no --sjdbFileChrStartEnd file; the DB is
+        # written from the seeded introns
+        src = None if self._rustar else getattr(
+            logan, "junc_bed" if self.config.longreads else "splice_sites", None)
         if src is not None and Path(src).is_file():
             shutil.copyfile(Path(src), self._splice_db_path)
             self._db_version = self._splice_log.record(self._splice_db_path)
@@ -1330,7 +1365,7 @@ class Controller:
             int(self.config.scan_workers) > 1
             and int(self.config.merge_batches) > 1
             and not self._serial
-            and not self.config.longreads   # the exact split relies on HISAT2's NH tags
+            and not self.config.longreads   # the exact split relies on NH tags (HISAT2, rustar)
         )
 
     def _n_scan_workers(self) -> int:
@@ -1340,9 +1375,11 @@ class Controller:
         a = self._aligner_threads()
         nsw = self._n_scan_workers()
         log.info(
-            "Thread budget (--threads %d): aligner %d (samtools sort -@ %d)%s%s; "
+            "Thread budget (--threads %d): aligner %d (%s)%s%s; "
             "rolling merge -@ %d, taken from the aligner while it runs",
-            self.config.threads, a, _sort_threads(a),
+            self.config.threads, a,
+            "rustar sorts its own BAM" if self._rustar
+            else f"samtools sort -@ {_sort_threads(a)}",
             (f", scan workers {nsw} (merged batches; main thread otherwise)" if nsw
              else ", main thread 1 (align-ahead)") if self._align_ex is not None else "",
             f", downloads 1 ({self._max_inflight} fastq-dump)" if not self._serial else "",
@@ -1431,7 +1468,8 @@ class Controller:
             Path(p).unlink(missing_ok=True)
         bdir = Path(paths.batch_dir)
         if bdir.is_dir():
-            names = ["Log.final.out", "Log.minimap2.err", self._splice_db_path.name]
+            names = ["Log.final.out", "Log.minimap2.err", "Log.rustar.err",
+                     self._splice_db_path.name]
             if remove_bam:
                 names.append("Aligned.out.bam")
             for name in names:
@@ -1478,6 +1516,23 @@ class Controller:
                     junc_bed=intron_db,
                     sort_threads=_sort_threads(threads),
                 )
+            elif self._rustar:
+                sjdb_index = None
+                if intron_db is not None:
+                    sjdb_index = sjdb_index_dir(self._sjdb_root, task.db_version)
+                result = align_batch_rustar(
+                    r1=paths.r1,
+                    r2=paths.r2,
+                    index_dir=self.config.index_prefix,
+                    batch_dir=paths.batch_dir,
+                    threads=threads,
+                    sjdb=intron_db,
+                    sjdb_index=sjdb_index,
+                    min_intron_len=self.config.min_intron_len,
+                )
+                # Batches are aligned one after the other in the order their
+                # DB version was pinned, so no later batch needs an older index.
+                prune_sjdb_indexes(self._sjdb_root, keep=sjdb_index)
             else:
                 result = align_batch_hisat2(
                     r1=paths.r1,
@@ -1487,6 +1542,7 @@ class Controller:
                     threads=threads,
                     intron_db=intron_db,
                     sort_threads=_sort_threads(threads),
+                    min_intron_len=self.config.min_intron_len,
                 )
         except RuntimeError as e:
             return _Aligned(t_align=time.monotonic() - t0, error=str(e) or "alignment failed")
@@ -1528,7 +1584,8 @@ class Controller:
             )
         else:
             spots = self.config.batch_size if task.n_batches == 1 else (x - n + 1)
-            stats = parse_hisat2_log(result.log, batch_size=spots)
+            parse_log = parse_star_log if self._rustar else parse_hisat2_log
+            stats = parse_log(result.log, batch_size=spots)
         uniq_pct = stats["uniq_pct"]
         if uniq_pct < self.config.min_uniq_pct:
             log.warning(
@@ -1649,15 +1706,25 @@ class Controller:
         tmp = self._splice_db_path.with_name(self._splice_db_path.name + ".tmp")
         if self.config.longreads:
             n = write_minimap2_junc_bed(introns, tmp)
+        elif self._rustar:
+            n = write_star_sjdb(introns, tmp)
         else:
             n = write_hisat2_splice_sites(introns, tmp)
         if tmp.exists():
             os.replace(tmp, self._splice_db_path)
             self._db_version = self._splice_log.record(self._splice_db_path)
         self._db_written = True
+        self._db_n_written = n
         self._db_new_keys = 0
         self._db_batches_since_write = 0
         return n
+
+    def _n_db_junctions(self) -> int:
+        """Junctions the splice DB would hold if it were written now."""
+        mm = self.config.splice_db_min_mult
+        if mm <= 1:
+            return len(self.stranded_introns.counts)
+        return sum(1 for v in self.stranded_introns.counts.values() if v >= mm)
 
     def _rebuild_intron_db(self) -> None:
         """Refresh the aligner's splice-site DB from stranded introns.
@@ -1671,7 +1738,12 @@ class Controller:
         rebuild via :func:`assign_strand`.
 
         Output format depends on the aligner: HISAT2 tab format for short reads,
-        BED12 (``--junc-bed``) for minimap2 long reads.
+        ``--sjdbFileChrStartEnd`` for rustar, BED12 (``--junc-bed``) for
+        minimap2 long reads.
+
+        rustar has to insert every DB version into its index, which costs
+        more than aligning a batch, so its DB is rewritten only when it has
+        grown by ``RUSTAR_DB_GROWTH`` since the last version.
         """
         if not self.cumulative_introns.counts and not self.stranded_introns.counts:
             return
@@ -1686,6 +1758,8 @@ class Controller:
                 need = need or (
                     self._db_batches_since_write >= self.config.splice_db_rewrite_every
                 )
+            if need and self._rustar and self._db_written:
+                need = self._n_db_junctions() >= RUSTAR_DB_GROWTH * self._db_n_written
             if need:
                 n = self._write_splice_db()
                 log.debug("Splice DB rewritten: %d junctions", n)
@@ -1806,6 +1880,8 @@ class Controller:
         Returns the process exit status (0, or EXIT_NO_USABLE_DATA when no
         batch passed the quality gate).
         """
+        if self._rustar:
+            prune_sjdb_indexes(self._sjdb_root)   # no alignment runs any more
         # Wait for rolling merges.
         if self._merge_ex is not None:
             self._merge_ex.shutdown(wait=True)
@@ -1864,7 +1940,7 @@ class Controller:
         if status == 0 and out_bam.is_file():
             status = self._assemble(out_bam)
         write_citations(self.config.outdir, mode=self._mode(), logan=self._logan_used(),
-                        assembled=bool(self._assembly))
+                        assembled=bool(self._assembly), aligner=self.config.aligner)
         return status
 
     def _mode(self) -> str:
@@ -1879,7 +1955,8 @@ class Controller:
         cfg = self.config
         try:
             self._assembly = assemble_bam(bam, Path(cfg.genome), cfg.outdir,
-                                          longreads=cfg.longreads, threads=cfg.threads)
+                                          longreads=cfg.longreads, threads=cfg.threads,
+                                          min_intron_len=cfg.min_intron_len)
         except (RuntimeError, OSError, ValueError) as e:
             log.error("Assembly of %s failed: %s. VARUS.bam is kept. Exit status %d.",
                       bam, e, EXIT_ASSEMBLY_FAILED)
@@ -1896,7 +1973,7 @@ class Controller:
     def _write_manifest(self) -> None:
         """Write VARUS.manifest.tsv: what ``varus replay`` needs besides the genome."""
         cfg = self.config
-        aligner = "minimap2" if cfg.longreads else "hisat2"
+        aligner = "minimap2" if cfg.longreads else cfg.aligner
         header = {
             "varus_manifest": FORMAT_VERSION,
             "varus_version": __version__,
@@ -1910,7 +1987,8 @@ class Controller:
             "mode": self._mode(),
             "logan": int(self._logan_used()),
             "aligner": aligner,
-            "aligner_version": tool_version(aligner),
+            "aligner_version": aligner_version(aligner),
+            "min_intron_len": "" if cfg.min_intron_len is None else cfg.min_intron_len,
             "samtools_version": tool_version("samtools"),
             "fastq_dump_version": tool_version("fastq-dump"),
             "batch_size": cfg.batch_size,

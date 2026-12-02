@@ -15,7 +15,8 @@ The default allowed set matches the Perl default: gtag, gcag, atac.
 Also provides :class:`StrandAssigner` (incremental, memoised variant used by
 the controller) and :func:`write_hisat2_splice_sites` to convert an
 :class:`~varus.introns.IntronCounts` into the tab-delimited format expected
-by ``hisat2 --known-splicesite-infile``, and :func:`write_minimap2_junc_bed`
+by ``hisat2 --known-splicesite-infile``, :func:`write_star_sjdb` for
+``rustar-aligner --sjdbFileChrStartEnd``, and :func:`write_minimap2_junc_bed`
 for the BED12 format expected by ``minimap2 --junc-bed``.
 """
 
@@ -197,6 +198,30 @@ def write_hisat2_splice_sites(introns: IntronCounts, path: Path) -> int:
             f.write(f"{chrom}\t{donor}\t{acceptor}\t{strand}\n")
             n += 1
     log.info("Wrote %d splice sites to %s", n, path)
+    return n
+
+
+def write_star_sjdb(introns: IntronCounts, path: Path) -> int:
+    """Write a ``--sjdbFileChrStartEnd`` file (STAR, rustar) from stranded introns.
+
+    Each line::
+
+        chrom \\t start \\t end \\t strand
+
+    with the 1-based first and last base of the intron, the coordinates of
+    :class:`~varus.introns.IntronCounts`. Introns with strand '.' are
+    skipped, as in :func:`write_hisat2_splice_sites`; so are introns that
+    start at the first base of a sequence (no donor exon). Returns the
+    number of records written.
+    """
+    n = 0
+    with path.open("w", encoding="utf-8") as f:
+        for (chrom, start, end, strand), _ in sorted(introns.counts.items()):
+            if strand not in ("+", "-") or start < 2:
+                continue
+            f.write(f"{chrom}\t{start}\t{end}\t{strand}\n")
+            n += 1
+    log.info("Wrote %d junctions to %s", n, path)
     return n
 
 

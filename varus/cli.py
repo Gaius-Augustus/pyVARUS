@@ -3,7 +3,8 @@
 Subcommands
 -----------
 runlist : query NCBI SRA for all RNA-seq runs of a species, write Runlist.tsv
-index   : build a HISAT2 (default) or minimap2 (``--longreads``) index
+index   : build a HISAT2 (default), rustar (``--aligner rustar``) or minimap2
+          (``--longreads``) index
 logan   : pre-screen and rank runs by aligning their Logan contigs
 run     : execute the online sampling loop (download + align + score);
           runs the Logan pre-screen first with --logan or --logan-dir;
@@ -78,6 +79,55 @@ def add_help_all(parser: argparse.ArgumentParser, what: str) -> None:
     )
 
 
+def _aligner_choice(p, index_note: str) -> None:
+    p.add_argument("--aligner", choices=["hisat2", "rustar"], default="hisat2",
+                   help="Short-read aligner (default hisat2). rustar (rustar-aligner, "
+                        "a Rust reimplementation of STAR) aligns introns shorter than "
+                        "20 bp, which HISAT2 cannot; it needs about 10 bytes of memory "
+                        f"per genome base. {index_note} Not with --longreads.")
+
+
+def _min_intron_arg(value: str) -> int:
+    from varus.align import SHORTEST_INTRON_LEN
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {value!r}")
+    if n < SHORTEST_INTRON_LEN:
+        raise argparse.ArgumentTypeError(f"must be at least {SHORTEST_INTRON_LEN}")
+    return n
+
+
+def check_aligner_args(aligner: str, longreads: bool,
+                       min_intron_len: Optional[int] = None) -> None:
+    """Exit with a message if the aligner options do not fit together."""
+    from varus.align import check_min_intron_len
+    if longreads and aligner != "hisat2":
+        raise SystemExit(f"--aligner {aligner} is a short-read aligner; --longreads "
+                         "always aligns with minimap2. Drop one of the two.")
+    if not longreads:
+        try:
+            check_min_intron_len(aligner, min_intron_len)
+        except ValueError as e:
+            raise SystemExit(str(e))
+
+
+def check_index(aligner: str, longreads: bool, index: Path) -> None:
+    """Exit with a message if ``index`` belongs to the other short-read aligner."""
+    from varus.align import rustar_index_ok
+    if longreads:
+        return
+    if aligner == "rustar" and not rustar_index_ok(index):
+        raise SystemExit(
+            f"--index {index} is not a rustar index directory (Genome, SA, SAindex, "
+            "...). Build it with `varus index GENOME --aligner rustar` and pass the "
+            "directory it prints (.../rustaridx).")
+    if aligner == "hisat2" and rustar_index_ok(index):
+        raise SystemExit(
+            f"--index {index} is a rustar index; add --aligner rustar, or pass a "
+            "HISAT2 index prefix (.../hisatidx) from `varus index`.")
+
+
 def _add_runlist(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser(
         "runlist",
@@ -104,7 +154,8 @@ def _add_runlist(sub: argparse._SubParsersAction) -> None:
 def _add_index(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser(
         "index",
-        help="Build a HISAT2 (default) or minimap2 (--longreads) index.",
+        help="Build a HISAT2 (default), rustar (--aligner rustar) or minimap2 "
+             "(--longreads) index.",
     )
     p.add_argument("genome", type=Path, help="Genome FASTA file.")
     p.add_argument("--outdir", type=Path, default=Path("genome"),
@@ -113,9 +164,11 @@ def _add_index(sub: argparse._SubParsersAction) -> None:
                    help="Threads for the index builder (default: 4).")
     p.add_argument("--prefix", default=None,
                    help="Index file prefix (default: 'hisatidx' for short reads, "
-                        "'mm2idx' for --longreads).")
+                        "'rustaridx' (a directory) for --aligner rustar, 'mm2idx' "
+                        "for --longreads).")
     p.add_argument("--longreads", action="store_true",
                    help="Build a minimap2 splice index instead of HISAT2.")
+    _aligner_choice(p, "Each aligner has its own index.")
 
 
 def _add_run(sub: argparse._SubParsersAction) -> None:
@@ -153,8 +206,10 @@ def _add_run(sub: argparse._SubParsersAction) -> None:
                         "libraries, PACBIO_SMRT or OXFORD_NANOPORE, to choose the "
                         "minimap2 preset (default: PACBIO_SMRT with a warning).")
     p.add_argument("--index", type=Path, required=True,
-                   help="HISAT2 index prefix (short reads, e.g. Sp/genome/hisatidx) "
-                        "or minimap2 .mmi file (--longreads, e.g. Sp/genome/mm2idx.mmi).")
+                   help="HISAT2 index prefix (short reads, e.g. Sp/genome/hisatidx), "
+                        "rustar index directory (--aligner rustar, e.g. "
+                        "Sp/genome/rustaridx) or minimap2 .mmi file (--longreads, "
+                        "e.g. Sp/genome/mm2idx.mmi).")
     p.add_argument("--outdir", type=Path, default=Path.cwd(),
                    help="Output directory (default: cwd).")
     p.add_argument("--threads", type=int, default=4,
@@ -170,6 +225,14 @@ def _add_run(sub: argparse._SubParsersAction) -> None:
                         "ONT direct-RNA runs). The preset is chosen per run from "
                         "the platform column of the runlist; --index is the .mmi "
                         "file; --batch-size defaults to 2000 and --min-mapq to 1.")
+    _aligner_choice(p, "--index must be an index of the same aligner.")
+    p.add_argument("--min-intron-len", type=_min_intron_arg, default=None, metavar="N",
+                   help="Shortest intron, in bp, for species with very short introns "
+                        "(e.g. 15 for Stentor): a shorter gap in a read is aligned as "
+                        "a deletion, and hints.gff reports introns from N bp on. "
+                        "Below 20 this needs --aligner rustar. Default: the aligner's "
+                        "own minimum (HISAT2 20, rustar 21) and introns from 32 bp "
+                        "in hints.gff, as bam2hints reports them.")
     p.add_argument("--logan", action=argparse.BooleanOptionalAction, default=False,
                    help="Run the Logan pre-screen before the first download (or "
                         "reuse <outdir>/logan/ if `varus logan` already wrote it); "
@@ -279,8 +342,9 @@ def _add_replay(sub: argparse._SubParsersAction) -> None:
     p.add_argument("genome", type=Path,
                    help="Genome FASTA the original run used (checked by MD5).")
     p.add_argument("--index", type=Path, required=True,
-                   help="Index of that genome from `varus index` (HISAT2 prefix, or the "
-                        "minimap2 .mmi for a --longreads run).")
+                   help="Index of that genome from `varus index` for the aligner of "
+                        "the original run (HISAT2 prefix, rustar index directory, or "
+                        "the minimap2 .mmi for a --longreads run).")
     p.add_argument("--outdir", type=Path, default=Path.cwd(),
                    help="Output directory (default: cwd).")
     p.add_argument("--threads", type=int, default=4,
@@ -325,6 +389,11 @@ def _add_assemble(sub: argparse._SubParsersAction) -> None:
                    help="Output directory (default: cwd).")
     p.add_argument("--threads", type=int, default=4,
                    help="StringTie threads (default 4).")
+    p.add_argument("--min-intron-len", type=_min_intron_arg, default=None, metavar="N",
+                   help="Shortest intron in hints.gff, in bp (default: the "
+                        "--min-intron-len of the VARUS run, from the manifest next "
+                        "to the BAM; 32 if that run did not set it). Not used with "
+                        "both --short and --long, which writes no hints.")
     add_help_all(p, "checks")
     g = expert_group(p, "expert", "Rarely needed.")
     g.add_argument("--skip-genome-check", action="store_true",
@@ -422,6 +491,7 @@ def main(argv: list[str] | None = None) -> int:
         check_sequence_lengths(args.genome)
 
     if args.cmd == "index":
+        check_aligner_args(args.aligner, args.longreads)
         if args.longreads:
             from varus.index import build_minimap2_index
             out = build_minimap2_index(
@@ -429,6 +499,14 @@ def main(argv: list[str] | None = None) -> int:
                 outdir=args.outdir,
                 threads=args.threads,
                 prefix=args.prefix or "mm2idx",
+            )
+        elif args.aligner == "rustar":
+            from varus.index import build_rustar_index
+            out = build_rustar_index(
+                genome=args.genome,
+                outdir=args.outdir,
+                threads=args.threads,
+                prefix=args.prefix or "rustaridx",
             )
         else:
             from varus.index import build_hisat2_index
@@ -448,6 +526,7 @@ def main(argv: list[str] | None = None) -> int:
             threads=max(1, args.threads), skip_genome_check=args.skip_genome_check,
             command=" ".join(shlex.quote(a) for a in ["varus"] + list(
                 sys.argv[1:] if argv is None else argv)),
+            min_intron_len=args.min_intron_len,
         )
 
     if args.cmd == "replay":
@@ -480,6 +559,15 @@ def main(argv: list[str] | None = None) -> int:
         import random
 
         require_stringtie()   # needed at the end; fail before hours of sampling
+        check_aligner_args(args.aligner, args.longreads, args.min_intron_len)
+        check_index(args.aligner, args.longreads, args.index)
+        if args.aligner == "rustar":
+            from varus.align import RUSTAR_EXE
+            if shutil.which(RUSTAR_EXE) is None:
+                raise SystemExit(
+                    f"{RUSTAR_EXE} not found on PATH; --aligner rustar needs it. It is "
+                    "in the pyVARUS container; docs/manual_install.md says how to "
+                    "install it otherwise.")
 
         if args.runlist is None and not args.fastq:
             raise SystemExit("varus run: give --runlist (SRA runs) and/or --fastq "
@@ -523,6 +611,8 @@ def main(argv: list[str] | None = None) -> int:
             bootstrap_all=args.bootstrap_all,
             profit_condition=args.profit_condition,
             longreads=args.longreads,
+            aligner=args.aligner,
+            min_intron_len=args.min_intron_len,
             min_mapq=min_mapq,
             drop_bam=not args.keep_bam,
             lambda_=float(advanced.get("lambda", 3.0)),

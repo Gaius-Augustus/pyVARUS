@@ -1,4 +1,4 @@
-"""Alignment of one batch (HISAT2 for short reads, minimap2 for long reads).
+"""Alignment of one batch (HISAT2 or rustar for short reads, minimap2 for long reads).
 
 The HISAT2 path improves on ``legacy/Implementation/src/HISAT_Aligner.cpp``:
 
@@ -12,6 +12,12 @@ The minimap2 path follows the same pipe-to-``samtools sort`` pattern; minimap2
 emits no end-of-run summary, so the quality gate is computed by scanning the
 sorted BAM with pysam (see :func:`count_minimap2_quality`).
 
+The rustar path (``varus run --aligner rustar``, :func:`align_batch_rustar`)
+is for species whose introns are shorter than HISAT2 can align: HISAT2 refuses
+``--min-intronlen`` below 20, rustar (a Rust reimplementation of STAR) takes
+any ``--alignIntronMin``. rustar sorts its own BAM and reads FASTQ only, so
+the batch FASTA is converted first.
+
 The output is ``<batch_dir>/Aligned.out.bam`` (coordinate-sorted), matching the
 filename the legacy controller already expects after its own post-conversion.
 """
@@ -20,6 +26,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 import shutil
 import signal
 import struct
@@ -28,6 +35,28 @@ from dataclasses import dataclass
 from pathlib import Path
 
 log = logging.getLogger(__name__)
+
+SHORT_READ_ALIGNERS = ("hisat2", "rustar")
+# Executable of every aligner name used in the CLI and the manifest.
+ALIGNER_EXE = {"hisat2": "hisat2", "rustar": "rustar-aligner", "minimap2": "minimap2"}
+# HISAT2 2.2 exits with "--min-intronlen arg must be at least 20".
+HISAT2_MIN_INTRON_LEN = 20
+# A --min-intron-len below 4 leaves no room for the two splice-site dinucleotides.
+SHORTEST_INTRON_LEN = 4
+
+
+def check_min_intron_len(aligner: str, min_intron_len: int | None) -> None:
+    """Raise ``ValueError`` if ``aligner`` cannot align introns that short."""
+    if min_intron_len is None:
+        return
+    if min_intron_len < SHORTEST_INTRON_LEN:
+        raise ValueError(f"--min-intron-len must be at least {SHORTEST_INTRON_LEN} "
+                         f"(got {min_intron_len})")
+    if aligner == "hisat2" and min_intron_len < HISAT2_MIN_INTRON_LEN:
+        raise ValueError(
+            f"HISAT2 cannot align introns shorter than {HISAT2_MIN_INTRON_LEN} bp "
+            f"(--min-intron-len {min_intron_len}); use --aligner rustar, with an "
+            "index from `varus index --aligner rustar`.")
 
 
 @dataclass(frozen=True)
@@ -71,6 +100,7 @@ def align_batch_hisat2(
     samtools: str = "samtools",
     sort_compression: int | None = 1,
     sort_threads: int | None = None,
+    min_intron_len: int | None = None,
 ) -> AlignmentResult:
     """Align one batch with HISAT2; write a sorted BAM.
 
@@ -92,7 +122,11 @@ def align_batch_hisat2(
         ``None`` keeps the samtools default.
     sort_threads
         ``samtools sort -@``; default ``threads - 1``.
+    min_intron_len
+        HISAT2 ``--min-intronlen`` (its default is 20, which is also the
+        smallest value it accepts). ``None`` leaves the default.
     """
+    check_min_intron_len("hisat2", min_intron_len)
     _require(hisat2)
     _require(samtools)
     batch_dir.mkdir(parents=True, exist_ok=True)
@@ -112,6 +146,8 @@ def align_batch_hisat2(
     # the sort and the final merge. The quality gate is parsed from HISAT2's
     # log, so it is unaffected.
     hisat_cmd += ["--mm", "--no-unal"]
+    if min_intron_len is not None:
+        hisat_cmd += ["--min-intronlen", str(int(min_intron_len))]
     if r2 is None:
         hisat_cmd += ["-U", str(r1)]
     else:
@@ -157,6 +193,260 @@ def align_batch_hisat2(
         raise RuntimeError(f"samtools sort exited with status {sort_rc}")
 
     return AlignmentResult(bam=bam_out, log=log_out)
+
+
+# ---------------------------------------------------------------------------
+# rustar (short reads, introns below HISAT2's 20 bp)
+# ---------------------------------------------------------------------------
+
+RUSTAR_EXE = ALIGNER_EXE["rustar"]
+# Files of a rustar (STAR-format) index that genomeGenerate and
+# --sjdbInsertSave All both write.
+RUSTAR_INDEX_FILES = ("Genome", "SA", "SAindex", "chrName.txt", "genomeParameters.txt")
+
+
+def rustar_index_ok(index_dir: Path) -> bool:
+    """True if ``index_dir`` holds a complete rustar index."""
+    d = Path(index_dir)
+    return d.is_dir() and all((d / f).is_file() and (d / f).stat().st_size > 0
+                              for f in RUSTAR_INDEX_FILES)
+
+
+def fasta_to_fastq(src: Path, dst: Path) -> int:
+    """Write the FASTA ``src`` as FASTQ ``dst``; return the number of records.
+
+    rustar-aligner 0.2.0 reads FASTQ only ("invalid name prefix" on a FASTA
+    record), and the batches are FASTA (``fastq-dump --fasta 120``, sequence
+    lines wrapped at 120). Every base gets quality ``I``; rustar, like STAR,
+    does not use the qualities to align, and ``--outSAMmode NoQS`` keeps them
+    out of the BAM. A record without sequence becomes one ``N``, so the two
+    files of a paired batch keep the same number of records.
+    """
+    n = 0
+    name: bytes | None = None
+    seq: list[bytes] = []
+    with open(src, "rb") as f, open(dst, "wb") as o:
+        def flush() -> None:
+            s = b"".join(seq) or b"N"
+            o.write(b"@" + name + b"\n" + s + b"\n+\n" + b"I" * len(s) + b"\n")
+
+        for line in f:
+            if line.startswith(b">"):
+                if name is not None:
+                    flush()
+                name = line[1:].rstrip(b"\r\n")
+                seq = []
+                n += 1
+            elif name is not None:
+                seq.append(line.strip())
+        if name is not None:
+            flush()
+    return n
+
+
+def sjdb_index_dir(root: Path, version: int) -> Path:
+    """Where the rustar index with splice-DB version ``version`` inserted is kept."""
+    return Path(root) / f"v{int(version)}"
+
+
+def prune_sjdb_indexes(root: Path, keep: Path | None = None) -> None:
+    """Delete the junction-inserted indexes under ``root`` except ``keep``.
+
+    Each is a full copy of the index (about 10 bytes per genome base); only
+    the one of the current splice-DB version is needed.
+    """
+    root = Path(root)
+    if not root.is_dir():
+        return
+    for d in root.iterdir():
+        if keep is not None and d == Path(keep):
+            continue
+        if d.is_dir():
+            shutil.rmtree(d, ignore_errors=True)
+        else:
+            d.unlink(missing_ok=True)
+    if keep is None:
+        try:
+            root.rmdir()
+        except OSError:
+            pass
+
+
+def align_batch_rustar(
+    r1: Path,
+    r2: Path | None,
+    *,
+    index_dir: Path,
+    batch_dir: Path,
+    threads: int = 4,
+    sjdb: Path | None = None,
+    sjdb_index: Path | None = None,
+    min_intron_len: int | None = None,
+    rustar: str = RUSTAR_EXE,
+    sort_compression: int | None = 1,
+) -> AlignmentResult:
+    """Align one batch with rustar-aligner; write a sorted BAM.
+
+    Parameters
+    ----------
+    r1, r2
+        FASTA files as for :func:`align_batch_hisat2`.
+    index_dir
+        rustar index directory from :func:`varus.index.build_rustar_index`.
+    batch_dir
+        Output directory; ``Aligned.out.bam``, ``Log.final.out`` (STAR's
+        summary, parsed by :func:`parse_star_log`) and ``Log.rustar.err``
+        (rustar's messages) go there.
+    sjdb
+        Known junctions (:func:`varus.strand.write_star_sjdb`) for
+        ``--sjdbFileChrStartEnd``. rustar inserts them into the index before
+        it aligns, which takes about 1 ms per junction (50 s for 48 000
+        junctions on an 80 Mbp genome, against 4 s to align 50 000 read
+        pairs; measured 2026-12-02).
+    sjdb_index
+        Directory for the index with ``sjdb`` inserted. If it holds an index
+        already, the batch is aligned against it and ``sjdb`` is not read;
+        otherwise the junctions are inserted and the result is saved there
+        (``--sjdbInsertSave All``) for the following batches. Both ways give
+        the same alignments. ``None``: insert without saving.
+    min_intron_len
+        ``--alignIntronMin``: a shorter reference gap is aligned as a
+        deletion, not as an intron. ``None`` leaves rustar's default (21).
+
+    The other options: ``--outSAMstrandField intronMotif`` adds the ``XS``
+    strand tag that StringTie needs to spliced reads and drops reads whose
+    junctions are non-canonical or disagree in strand; ``--outSAMmode NoQS``
+    leaves the placeholder qualities out; ``--outSJtype None`` suppresses
+    ``SJ.out.tab``. Unmapped reads are not written (rustar's default), as in
+    the HISAT2 path.
+    """
+    check_min_intron_len("rustar", min_intron_len)
+    _require(rustar)
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    bam_out = batch_dir / "Aligned.out.bam"
+    log_out = batch_dir / "Log.final.out"
+    err_out = batch_dir / "Log.rustar.err"
+    # rustar writes fixed file names next to --outFileNamePrefix
+    work = batch_dir / "rustar"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir()
+    try:
+        reads = []
+        for i, fa in enumerate([r1] if r2 is None else [r1, r2], start=1):
+            fq = work / f"reads_{i}.fastq"
+            fasta_to_fastq(fa, fq)
+            reads.append(str(fq))
+
+        genome_dir = Path(index_dir)
+        cmd: list[str] = [rustar, "--runThreadN", str(threads)]
+        save_to: Path | None = None
+        if sjdb is not None and sjdb.is_file() and sjdb.stat().st_size > 0:
+            if sjdb_index is not None and rustar_index_ok(sjdb_index):
+                genome_dir = Path(sjdb_index)
+            else:
+                cmd += ["--sjdbFileChrStartEnd", str(sjdb)]
+                if sjdb_index is not None:
+                    cmd += ["--sjdbInsertSave", "All"]
+                    save_to = Path(sjdb_index)
+        cmd += [
+            "--genomeDir", str(genome_dir),
+            "--readFilesIn", *reads,
+            "--outSAMtype", "BAM", "SortedByCoordinate",
+            "--outSAMstrandField", "intronMotif",
+            "--outSAMmode", "NoQS",
+            "--outSJtype", "None",
+            "--outFileNamePrefix", str(work) + "/",
+        ]
+        if sort_compression is not None:
+            cmd += ["--outBAMcompression", str(int(sort_compression))]
+        if min_intron_len is not None:
+            cmd += ["--alignIntronMin", str(int(min_intron_len))]
+
+        log.info("rustar-aligner%s -> %s", " (inserting junctions)" if save_to else "", bam_out)
+        log.debug("rustar cmd: %s", " ".join(cmd))
+        with err_out.open("wb") as errf:
+            rc = subprocess.run(cmd, stdout=errf, stderr=subprocess.STDOUT).returncode
+        if rc != 0:
+            # the batch directory, with the log, is deleted after a failure
+            raise RuntimeError(
+                f"rustar-aligner exited with status {rc}: "
+                + (_last_error_line(err_out) or
+                   "no error message; probably out of memory (rustar needs about 10 "
+                   "bytes per genome base, three times that while it inserts junctions)"))
+        bam = work / "Aligned.sortedByCoord.out.bam"
+        if not bam.is_file() or bam.stat().st_size == 0:
+            raise RuntimeError("rustar-aligner wrote no BAM: "
+                               + (_last_error_line(err_out) or f"see {err_out}"))
+        os.replace(bam, bam_out)
+        final = work / "Log.final.out"
+        if final.is_file():
+            os.replace(final, log_out)
+        else:
+            raise RuntimeError(f"rustar-aligner wrote no Log.final.out; see {err_out}")
+        if save_to is not None:
+            _install_sjdb_index(work / "_STARgenome", save_to)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return AlignmentResult(bam=bam_out, log=log_out)
+
+
+def _last_error_line(err_log: Path) -> str:
+    """The last line of rustar's output that reports an error, or ''.
+
+    rustar logs ``[time LEVEL module] message`` lines and ends a failed run
+    with ``Error: ...`` and a ``Caused by:`` block.
+    """
+    try:
+        lines = [ln.strip() for ln in err_log.read_text(
+            encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    except OSError:
+        return ""
+    for ln in reversed(lines):
+        if ln.startswith("Error:") or " ERROR " in ln:
+            return ln
+    return ""
+
+
+def _install_sjdb_index(saved: Path, dst: Path) -> None:
+    """Move the index rustar saved after inserting junctions to ``dst``.
+
+    ``dst`` appears by a rename, so a directory there is a complete index. A
+    failure only costs speed (the next batch inserts again): it is logged.
+    """
+    if not rustar_index_ok(saved):
+        log.warning("rustar-aligner saved no complete index in %s; the next batch "
+                    "inserts the junctions again", saved)
+        return
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(dst.name + ".partial")
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.move(str(saved), str(tmp))
+        shutil.rmtree(dst, ignore_errors=True)
+        os.replace(tmp, dst)
+    except OSError as e:
+        log.warning("Could not keep the junction-inserted index in %s (%s); the next "
+                    "batch inserts the junctions again", dst, e)
+
+
+def parse_star_log(log_path: Path, batch_size: int) -> dict[str, float]:
+    """Parse ``Log.final.out`` of rustar (STAR's format) for the unique share.
+
+    Same dict as :func:`parse_hisat2_log`: ``num_uniq`` is "Uniquely mapped
+    reads number" (read pairs for paired-end input), ``uniq_pct`` its share
+    of ``batch_size``.
+    """
+    if not log_path.is_file():
+        raise FileNotFoundError(log_path)
+    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        key, sep, val = line.partition("|")
+        if sep and key.strip() == "Uniquely mapped reads number":
+            try:
+                num_uniq = int(val.strip())
+            except ValueError:
+                break
+            return {"num_uniq": float(num_uniq), "uniq_pct": 100.0 * num_uniq / batch_size}
+    return {"num_uniq": 0, "uniq_pct": 0.0}
 
 
 LONGREAD_PRESETS: dict[str, list[str]] = {

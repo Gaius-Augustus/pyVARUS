@@ -1,4 +1,4 @@
-"""Build a HISAT2 or minimap2 index for a genome FASTA.
+"""Build a HISAT2, rustar or minimap2 index for a genome FASTA.
 
 Replaces the index-building branch of ``legacy/runVARUS.pl``.
 
@@ -6,6 +6,9 @@ For short reads we invoke ``hisat2-build`` directly. The output prefix matches
 what the legacy aligner expected (``<outdir>/hisatidx``), so a ``varus run``
 task can point at ``--index <outdir>`` and HISAT2 will resolve
 ``<outdir>/hisatidx.*.ht2``.
+
+With ``--aligner rustar`` we invoke ``rustar-aligner --runMode genomeGenerate``
+(the STAR index format); the index is the directory ``<outdir>/rustaridx``.
 
 For long reads (``--longreads``) we invoke ``minimap2 -d`` with the ``splice``
 preset. minimap2 can index on the fly, but pre-building a ``.mmi`` saves the
@@ -17,12 +20,13 @@ from __future__ import annotations
 
 import glob
 import logging
+import math
 import re
 import shutil
 import subprocess
 from pathlib import Path
 
-from varus.align import minimap2_index_parts
+from varus.align import RUSTAR_EXE, minimap2_index_parts, rustar_index_ok
 
 log = logging.getLogger(__name__)
 
@@ -110,6 +114,104 @@ def _hisat2_index_files(prefix: Path) -> list[Path]:
     """The ``<prefix>.<n>.ht2`` (or ``.ht2l``, genomes > 4 Gbp) files."""
     return sorted(f for f in prefix.parent.glob(f"{glob.escape(prefix.name)}.*.ht2*")
                   if re.fullmatch(r"\d+\.ht2l?", f.name[len(prefix.name) + 1:]))
+
+
+# rustar keeps the genome and its suffix array in memory: 815 MB peak to
+# index and 1.0 GB to align on an 80 Mbp genome, 2.4 GB while junctions are
+# inserted (rustar-aligner 0.2.0, measured 2026-12-02). Larger genomes were
+# not measured; STAR needs about 10 bytes per base there too.
+RUSTAR_BYTES_PER_BASE = 10
+RUSTAR_INSERT_BYTES_PER_BASE = 30
+
+
+def rustar_index_params(lengths: list[int]) -> tuple[int, int]:
+    """``(--genomeSAindexNbases, --genomeChrBinNbits)`` for a genome.
+
+    As the STAR manual advises: ``min(14, log2(genome length) / 2 - 1)``,
+    because the default 14 fails or wastes memory on small genomes, and
+    ``min(18, log2(max(genome length / number of sequences, 100)))`` for
+    assemblies with many scaffolds.
+    """
+    total = sum(lengths)
+    if total <= 0 or not lengths:
+        raise ValueError("rustar_index_params: empty genome")
+    sa = max(1, min(14, int(math.log2(total) / 2 - 1)))
+    chr_bits = min(18, int(math.log2(max(total / len(lengths), 100))))
+    return sa, chr_bits
+
+
+def build_rustar_index(
+    genome: Path,
+    outdir: Path,
+    threads: int = 4,
+    prefix: str = "rustaridx",
+) -> Path:
+    """Build a rustar (STAR-format) index. Returns the index *directory*.
+
+    The index is written to ``<outdir>/<prefix>.partial`` and renamed once
+    rustar has exited 0, so a build killed by a time limit is never used.
+    """
+    if not genome.is_file():
+        raise FileNotFoundError(f"genome FASTA not found: {genome}")
+    if shutil.which(RUSTAR_EXE) is None:
+        raise RuntimeError(f"{RUSTAR_EXE} not found on PATH")
+    lengths = _fai_lengths(genome)
+    if not lengths:
+        raise RuntimeError(f"could not read the sequence lengths of {genome} "
+                           "(needed for the rustar index parameters)")
+    sa, chr_bits = rustar_index_params([ln for _, ln in lengths])
+    total = sum(ln for _, ln in lengths)
+    _warn_rustar_memory(total)
+
+    outdir.mkdir(parents=True, exist_ok=True)
+    idx_dir = outdir / prefix
+    tmp_dir = outdir / f"{prefix}.partial"
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir()
+    cmd = [
+        RUSTAR_EXE,
+        "--runMode", "genomeGenerate",
+        "--runThreadN", str(threads),
+        "--genomeDir", str(tmp_dir),
+        "--genomeFastaFiles", str(genome),
+        "--genomeSAindexNbases", str(sa),
+        "--genomeChrBinNbits", str(chr_bits),
+        "--outFileNamePrefix", str(tmp_dir) + "/genomeGenerate_",
+    ]
+    log.info("Running: %s", " ".join(cmd))
+    try:
+        subprocess.run(cmd, check=True)
+    except subprocess.CalledProcessError as e:
+        raise RuntimeError(
+            f"{RUSTAR_EXE} genomeGenerate exited with status {e.returncode}. Without an "
+            f"error message above it probably ran out of memory (about "
+            f"{_rustar_gb(total, RUSTAR_BYTES_PER_BASE):.1f} GB needed).") from e
+    if not rustar_index_ok(tmp_dir):
+        raise RuntimeError(f"{RUSTAR_EXE} wrote no complete index in {tmp_dir}")
+    shutil.rmtree(idx_dir, ignore_errors=True)
+    tmp_dir.replace(idx_dir)
+    log.info("rustar index written to %s", idx_dir)
+    return idx_dir
+
+
+def _rustar_gb(genome_bases: int, bytes_per_base: int) -> float:
+    """Memory estimate in GB: the index in memory plus 1 GB for the rest."""
+    return genome_bases * bytes_per_base / 2**30 + 1.0
+
+
+def _warn_rustar_memory(genome_bases: int) -> None:
+    """Log what rustar will need for this genome and warn if it is not there."""
+    from varus.logan import available_memory_bytes
+
+    need = _rustar_gb(genome_bases, RUSTAR_BYTES_PER_BASE)
+    insert = _rustar_gb(genome_bases, RUSTAR_INSERT_BYTES_PER_BASE)
+    log.info("rustar needs about %.1f GB of memory for this genome (%.2f Gbp) to index "
+             "and to align, and about %.1f GB while `varus run` inserts junctions "
+             "into the index", need, genome_bases / 1e9, insert)
+    avail = available_memory_bytes()
+    if avail is not None and avail / 2**30 < need:
+        log.warning("Only %.1f GB of memory is available; rustar may be killed. HISAT2 "
+                    "(the default aligner) needs far less.", avail / 2**30)
 
 
 def build_minimap2_index(

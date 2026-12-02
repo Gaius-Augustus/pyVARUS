@@ -17,6 +17,13 @@ Paludamentum reads from a VARUS BAM (see ``docs/plan_stringtie_assembly.md``).
     above 65535 (65537 identical introns come out as ``mult`` 1); here the
     count is exact.
 
+    bam2hints takes a reference gap of 32 bp or more for an intron, closes
+    gaps up to 14 bp as deletions and drops an alignment with a gap in
+    between. With ``varus run --min-intron-len N`` the first limit is ``N``
+    (bam2hints ``--minintronlen``) and the second at most ``N - 1``
+    (``--maxgaplen``), for species with shorter introns (*Stentor*: 15 and
+    16 bp).
+
     :mod:`varus.introns` is a different, simpler extraction (every CIGAR
     ``N``, no length window) that feeds the aligner's splice-site DB and
     ``introns.gff``; it is not changed.
@@ -53,6 +60,23 @@ MAX_GENE_LEN = 400_000    # alignments spanning more are ignored
 PRIORITY = 4
 SOURCE = "E"
 
+
+
+def hint_gap_limits(min_intron_len: Optional[int] = None) -> Tuple[int, int]:
+    """``(max_gap_len, min_intron_len)`` of the hint extraction.
+
+    ``None`` gives bam2hints' defaults (14, 32). Otherwise the shortest
+    intron is ``min_intron_len`` and gaps shorter than it, at most 14 bp,
+    are closed as deletions.
+    """
+    if min_intron_len is None:
+        return MAX_GAP_LEN, MIN_INTRON_LEN
+    n = int(min_intron_len)
+    if n < 1:
+        raise ValueError(f"min_intron_len must be positive (got {min_intron_len})")
+    return min(MAX_GAP_LEN, n - 1), n
+
+
 _MATCH = (0, 7, 8)        # M, =, X
 _REF_GAP = (2, 3)         # D, N
 _IGNORED = (4, 5, 6)      # S, H, P
@@ -73,11 +97,13 @@ def require_stringtie(stringtie: str = "stringtie") -> None:
 # Intron hints (bam2hints --intronsonly)
 # ---------------------------------------------------------------------------
 
-def _alignment_introns(start0: int, cigar) -> List[Tuple[int, int]]:
+def _alignment_introns(start0: int, cigar, min_intron_len: int = MIN_INTRON_LEN,
+                       max_gap_len: int = MAX_GAP_LEN) -> List[Tuple[int, int]]:
     """Intron hints of one alignment, as bam2hints derives them.
 
     ``start0`` is the 0-based alignment start, ``cigar`` pysam's
     ``cigartuples``. Returns 1-based inclusive ``(start, end)`` pairs.
+    ``min_intron_len`` and ``max_gap_len`` as from :func:`hint_gap_limits`.
     """
     # PSL-like blocks: length, 1-based query start, 1-based target start
     b: List[int] = []
@@ -111,13 +137,13 @@ def _alignment_introns(start0: int, cigar) -> List[Tuple[int, int]]:
     ends: List[int] = []
     fol_ok: List[bool] = []
     for i in range(n):
-        gap = MIN_INTRON_LEN if not begins else t[i] - ends[-1] - 1
+        gap = min_intron_len if not begins else t[i] - ends[-1] - 1
         ok = i < n - 1 and q[i + 1] - q[i] - b[i] <= MAX_QGAP_LEN
-        if MIN_INTRON_LEN <= gap <= MAX_INTRON_LEN:
+        if min_intron_len <= gap <= MAX_INTRON_LEN:
             begins.append(t[i])
             ends.append(t[i] + b[i] - 1)
             fol_ok.append(ok)
-        elif gap <= MAX_GAP_LEN:
+        elif gap <= max_gap_len:
             ends[-1] = t[i] + b[i] - 1
             fol_ok[-1] = ok
         else:
@@ -136,16 +162,20 @@ def _alignment_introns(start0: int, cigar) -> List[Tuple[int, int]]:
     return out
 
 
-def bam2hints_introns(bam_path: Path, threads: int = 1) -> Dict[str, Dict[Tuple[int, int], int]]:
+def bam2hints_introns(bam_path: Path, threads: int = 1,
+                      min_intron_len: Optional[int] = None
+                      ) -> Dict[str, Dict[Tuple[int, int], int]]:
     """``bam2hints --intronsonly`` on a coordinate-sorted BAM.
 
     Returns ``{chrom: {(start, end): mult}}``; the dict keeps the order in
     which the chromosomes first occur in the BAM, which is bam2hints'
     output order. Every record counts, as in bam2hints (secondary and
-    supplementary alignments, both mates).
+    supplementary alignments, both mates). ``min_intron_len``: see
+    :func:`hint_gap_limits`.
     """
     import pysam  # extras "align"
 
+    max_gap, min_intron = hint_gap_limits(min_intron_len)
     out: Dict[str, Dict[Tuple[int, int], int]] = {}
     with pysam.AlignmentFile(str(bam_path), "rb", threads=max(1, threads)) as bam:
         names = bam.references
@@ -153,10 +183,10 @@ def bam2hints_introns(bam_path: Path, threads: int = 1) -> Dict[str, Dict[Tuple[
             cig = read.cigartuples
             if not cig or read.reference_id < 0:
                 continue
-            # an intron needs a reference gap longer than MAX_GAP_LEN
-            if not any(op in _REF_GAP and ln > MAX_GAP_LEN for op, ln in cig):
+            # an intron needs a reference gap longer than the closed gaps
+            if not any(op in _REF_GAP and ln > max_gap for op, ln in cig):
                 continue
-            introns = _alignment_introns(read.reference_start, cig)
+            introns = _alignment_introns(read.reference_start, cig, min_intron, max_gap)
             if not introns:
                 continue
             d = out.setdefault(names[read.reference_id], {})
@@ -165,17 +195,20 @@ def bam2hints_introns(bam_path: Path, threads: int = 1) -> Dict[str, Dict[Tuple[
     return out
 
 
-def write_hints(bam_path: Path, genome: Path, out_path: Path, threads: int = 1) -> int:
+def write_hints(bam_path: Path, genome: Path, out_path: Path, threads: int = 1,
+                min_intron_len: Optional[int] = None) -> int:
     """Write ``hints.gff``; return the number of hint lines.
 
     Equivalent to ``bam2hints --intronsonly --in=BAM --out=tmp`` and
     ``filterIntronsFindStrand.pl genome tmp --score``: strand from the
     splice-site dinucleotides (GT-AG, GC-AG, AT-AC), other introns dropped,
-    score column = multiplicity.
+    score column = multiplicity. With ``min_intron_len`` bam2hints would be
+    called with ``--minintronlen`` and ``--maxgaplen`` as from
+    :func:`hint_gap_limits`.
     """
     from varus.strand import StrandAssigner
 
-    introns = bam2hints_introns(bam_path, threads=threads)
+    introns = bam2hints_introns(bam_path, threads=threads, min_intron_len=min_intron_len)
     strander = StrandAssigner(genome)
     tmp = out_path.with_name(out_path.name + ".tmp")
     n = n_drop = 0
@@ -288,19 +321,25 @@ def gtf_fingerprint(path: Path) -> str:
 
 
 def assemble_bam(bam: Path, genome: Path, outdir: Path, *, longreads: bool,
-                 threads: int = 1, stringtie: str = "stringtie") -> Dict[str, str]:
+                 threads: int = 1, stringtie: str = "stringtie",
+                 min_intron_len: Optional[int] = None) -> Dict[str, str]:
     """Write ``stringtie.gtf`` and ``hints.gff`` for one VARUS BAM.
 
     StringTie runs in the background while the hints are extracted. Returns
     the manifest keys that describe both files. Raises ``RuntimeError`` when
-    StringTie fails; the BAM is left alone.
+    StringTie fails; the BAM is left alone. ``min_intron_len`` is the
+    shortest intron in ``hints.gff`` (:func:`hint_gap_limits`); StringTie
+    takes every intron the aligner wrote and has no such option (it
+    assembled 15 and 16 bp introns from rustar alignments, StringTie 3.0.3,
+    2026-12-02).
     """
     gtf = outdir / STRINGTIE_NAME
     hints = outdir / HINTS_NAME
     kw = {"long_bam": bam} if longreads else {"short_bam": bam}
     proc = run_stringtie(gtf, threads=threads, stringtie=stringtie, **kw)
     try:
-        write_hints(bam, genome, hints, threads=max(1, min(4, threads)))
+        write_hints(bam, genome, hints, threads=max(1, min(4, threads)),
+                    min_intron_len=min_intron_len)
     except BaseException:
         proc.kill()
         proc.wait()
@@ -308,11 +347,12 @@ def assemble_bam(bam: Path, genome: Path, outdir: Path, *, longreads: bool,
         raise
     finish_stringtie(proc, gtf)
     return assembly_header(gtf, hints, longreads=longreads, threads=threads,
-                           stringtie=stringtie)
+                           stringtie=stringtie, min_intron_len=min_intron_len)
 
 
 def assembly_header(gtf: Path, hints: Optional[Path], *, longreads: Optional[bool],
-                    threads: int, stringtie: str = "stringtie") -> Dict[str, str]:
+                    threads: int, stringtie: str = "stringtie",
+                    min_intron_len: Optional[int] = None) -> Dict[str, str]:
     """Manifest keys for an assembly; ``longreads=None`` means ``--mix``."""
     args = "--mix" if longreads is None else ("-L" if longreads else "")
     out = {
@@ -325,6 +365,8 @@ def assembly_header(gtf: Path, hints: Optional[Path], *, longreads: Optional[boo
     if hints is not None:
         out["hints"] = hints.name
         out["hints_md5"] = content_md5(hints)
+        if min_intron_len is not None:
+            out["hints_min_intron_len"] = str(int(min_intron_len))
     return out
 
 
@@ -355,18 +397,38 @@ def _check_input(bam: Path, mode: str, genome_md5: str, skip_genome_check: bool)
                          "formatting, pass --skip-genome-check.")
 
 
-def _logan_used(bam: Path) -> bool:
-    """True when the VARUS manifest next to ``bam`` records a Logan pre-screen."""
+def _manifest_header(bam: Path) -> Dict[str, str]:
+    """Header of the VARUS manifest next to ``bam``; empty if there is none."""
     from varus.provenance import MANIFEST_NAME, read_manifest
 
     man = Path(bam).parent / MANIFEST_NAME
-    return man.is_file() and read_manifest(man)[0].get("logan") == "1"
+    return read_manifest(man)[0] if man.is_file() else {}
+
+
+def manifest_min_intron_len(bam: Path) -> Optional[int]:
+    """``--min-intron-len`` of the VARUS run that wrote ``bam``, from the
+    manifest next to it; None if there is none or the run did not set it."""
+    val = _manifest_header(bam).get("min_intron_len", "")
+    try:
+        return int(val) if val != "" else None
+    except ValueError:
+        return None
+
+
+def _logan_used(bam: Path) -> bool:
+    """True when the VARUS manifest next to ``bam`` records a Logan pre-screen."""
+    return _manifest_header(bam).get("logan") == "1"
 
 
 def assemble_cli(genome: Path, outdir: Path, *, short_bam: Optional[Path] = None,
                  long_bam: Optional[Path] = None, threads: int = 1,
-                 skip_genome_check: bool = False, command: str = "") -> int:
-    """``varus assemble``: one BAM → stringtie.gtf + hints.gff; both → ``--mix`` GTF."""
+                 skip_genome_check: bool = False, command: str = "",
+                 min_intron_len: Optional[int] = None) -> int:
+    """``varus assemble``: one BAM → stringtie.gtf + hints.gff; both → ``--mix`` GTF.
+
+    ``min_intron_len`` (shortest intron in ``hints.gff``) defaults to the
+    ``--min-intron-len`` of the VARUS run, read from its manifest.
+    """
     from varus import __version__
     from varus.citations import write_citations
     from varus.provenance import file_md5, now_iso
@@ -392,7 +454,13 @@ def assemble_cli(genome: Path, outdir: Path, *, short_bam: Optional[Path] = None
         mode = "mixed"
     else:
         bam = Path(short_bam or long_bam)
-        keys = assemble_bam(bam, genome, outdir, longreads=bool(long_bam), threads=threads)
+        if min_intron_len is None:
+            min_intron_len = manifest_min_intron_len(bam)
+            if min_intron_len is not None:
+                log.info("Shortest intron in %s: %d bp (--min-intron-len of the VARUS "
+                         "run, from its manifest)", HINTS_NAME, min_intron_len)
+        keys = assemble_bam(bam, genome, outdir, longreads=bool(long_bam), threads=threads,
+                            min_intron_len=min_intron_len)
         mode = "longreads" if long_bam else "shortreads"
 
     header = {
@@ -412,6 +480,8 @@ def assemble_cli(genome: Path, outdir: Path, *, short_bam: Optional[Path] = None
             v = str(v).replace("\n", " ").replace("\t", " ")
             f.write(f"#{k}={v}\n")
     write_citations(outdir, mode=mode, subcommand="assemble",
-                    logan=any(_logan_used(b) for b in (short_bam, long_bam) if b))
+                    logan=any(_logan_used(b) for b in (short_bam, long_bam) if b),
+                    aligner=(_manifest_header(short_bam).get("aligner") or "hisat2")
+                    if short_bam else "hisat2")
     log.info("Assembly written to %s (%s)", outdir, mode)
     return 0

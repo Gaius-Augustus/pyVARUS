@@ -54,6 +54,15 @@ params.varus_logan_top      = (params.containsKey('varus_logan_top') && params.v
 // The minimap2 preset is auto-selected per run from SRA platform metadata.
 params.longreads            = (params.containsKey('longreads') ? params.longreads : false) as boolean
 
+// Short-read aligner: 'hisat2' (default) or 'rustar' (rustar-aligner, the STAR
+// algorithm), which aligns introns shorter than HISAT2's 20 bp and needs about
+// 10 bytes of memory per genome base. Not with --longreads.
+params.varus_aligner        = (params.containsKey('varus_aligner') && params.varus_aligner != null ? params.varus_aligner : 'hisat2') as String
+// Shortest intron in bp (`varus run --min-intron-len`), for species with very
+// short introns, e.g. 15 for Stentor (below 20 needs varus_aligner = 'rustar').
+// null: the aligner's own minimum and introns from 32 bp in hints.gff.
+params.varus_min_intron_len = (params.containsKey('varus_min_intron_len') ? params.varus_min_intron_len : null)
+
 // Keep and publish VARUS.bam (`varus run --keep-bam`). Off: `varus run` deletes it once
 // stringtie.gtf and hints.gff are written (`varus replay` rebuilds it).
 // Keep it to combine a short- and a long-read run with `varus assemble`.

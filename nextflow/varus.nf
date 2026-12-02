@@ -6,12 +6,14 @@
 // Each process expects the `varus` CLI on $PATH (`pip install -e .[align]`)
 // plus `hisat2`, `hisat2-build`, `samtools`, `fastq-dump`, `minimap2` and
 // `stringtie` (3.0.3).
-// With `--longreads` set, `minimap2` replaces hisat2/hisat2-build.
+// With `--longreads` set, `minimap2` replaces hisat2/hisat2-build; with
+// `--varus_aligner rustar`, `rustar-aligner` does (short introns, see below).
 //
 // The processes feed each other:
 //
 //     VARUS_RUNLIST -> Runlist.tsv (NCBI Entrez query for the species)
-//     VARUS_INDEX   -> HISAT2 (or minimap2 with --longreads) index of the genome
+//     VARUS_INDEX   -> HISAT2 index of the genome (rustar with --varus_aligner
+//                      rustar, minimap2 with --longreads)
 //     VARUS_LOGAN   -> pre-screen from Logan contigs (off by default; --varus_logan true)
 //     VARUS_RUN     -> online loop: download SRA batches, align, score tiles;
 //                      StringTie assembly + intron hints of the BAM. The BAM
@@ -27,7 +29,27 @@
 // HISAT2 alignment 26 GB, minimap2 alignment ~30 GB per 8 Gbp part, and the
 // `varus logan` main process ~25 GB for 500 runs. A task killed for memory
 // (exit 137-140) is retried with twice the memory and time.
+//
+// rustar (--varus_aligner rustar) keeps the genome and its suffix array in
+// memory. Measured on an 80 Mbp genome only (2026-12-02): 10 bytes per base
+// to index and to align, 30 while `varus run` inserts known junctions into
+// the index. The factors below assume that this holds for larger genomes,
+// as it does for STAR.
 def genomeGb(genome) { genome.size() / 1e9 }
+// A parent workflow that includes this module need not define the two
+// parameters: unset means HISAT2 and the default intron lengths.
+def shortAligner() { params.varus_aligner ?: 'hisat2' }
+def useRustar() { shortAligner() == 'rustar' && !params.longreads }
+def checkAligner() {
+    def minIntron = params.varus_min_intron_len
+    if (!(shortAligner() in ['hisat2', 'rustar']))
+        error "varus_aligner must be 'hisat2' or 'rustar' (got '${shortAligner()}')"
+    if (shortAligner() == 'rustar' && params.longreads)
+        error "varus_aligner = 'rustar' is a short-read aligner; --longreads aligns with minimap2"
+    if (minIntron && (minIntron as int) < 20 && !params.longreads && !useRustar())
+        error "varus_min_intron_len ${minIntron}: HISAT2 cannot align introns shorter than 20 bp; set varus_aligner = 'rustar'"
+}
+def indexPrefix() { params.longreads ? 'mm2idx' : (useRustar() ? 'rustaridx' : 'hisatidx') }
 def memGb(double gb, int attempt) { "${(long) Math.ceil(gb * attempt)} GB" }
 def hours(double h, int attempt) { "${(long) Math.ceil(h * attempt)}h" }
 
@@ -69,8 +91,9 @@ process VARUS_INDEX {
     tag { species }
     publishDir { "${params.outdir}/${species.replaceAll(' ', '_')}/varus" }, mode: 'copy', overwrite: true
     cpus { params.varus_index_cpus ?: 8 }
-    // minimap2 (--longreads) builds parts of <= 8 Gbp; hisat2-build all at once
-    memory { memGb(Math.max(8.0, 9 * (params.longreads ? Math.min(genomeGb(genome), 8.0) : genomeGb(genome)) + 4), task.attempt) }
+    // minimap2 (--longreads) builds parts of <= 8 Gbp; hisat2-build all at once;
+    // rustar 10 bytes per base
+    memory { memGb(Math.max(8.0, (useRustar() ? 11 : 9) * (params.longreads ? Math.min(genomeGb(genome), 8.0) : genomeGb(genome)) + 4), task.attempt) }
     time { hours(Math.max(4.0, genomeGb(genome)), task.attempt) }
     errorStrategy { task.exitStatus in 137..140 && task.attempt <= 2 ? 'retry' : 'terminate' }
 
@@ -82,8 +105,10 @@ process VARUS_INDEX {
               path("genome_index"), val(extra)
 
     script:
+    checkAligner()
     def longArg = params.longreads ? '--longreads' : ''
-    def prefix  = params.longreads ? 'mm2idx'      : 'hisatidx'
+    def alignerArg = useRustar() ? '--aligner rustar' : ''
+    def prefix  = indexPrefix()
     """
     set -euo pipefail
     mkdir -p genome_index
@@ -91,13 +116,14 @@ process VARUS_INDEX {
         --outdir genome_index \\
         --threads ${task.cpus} \\
         --prefix ${prefix} \\
-        ${longArg}
+        ${longArg} ${alignerArg}
     """
 
     stub:
     """
-    mkdir -p genome_index
+    mkdir -p genome_index/rustaridx
     touch genome_index/hisatidx.1.ht2 genome_index/mm2idx.mmi
+    for f in Genome SA SAindex chrName.txt genomeParameters.txt; do echo stub > genome_index/rustaridx/\$f; done
     """
 }
 
@@ -173,9 +199,10 @@ process VARUS_RUN {
     tag { species }
     publishDir { "${params.outdir}/${species.replaceAll(' ', '_')}/varus" }, mode: 'copy', overwrite: true
     cpus { params.varus_run_cpus ?: 16 }
-    // aligner index (HISAT2 ~1.8 x the FASTA; minimap2 one part of <= 8 Gbp)
-    // plus samtools sort buffers and the main process
-    memory { memGb(Math.max(24.0, (params.longreads ? 4 * Math.min(genomeGb(genome), 8.0) : 2 * genomeGb(genome)) + 16), task.attempt) }
+    // aligner index (HISAT2 ~1.8 x the FASTA; minimap2 one part of <= 8 Gbp;
+    // rustar 30 x while it inserts junctions) plus samtools sort buffers and
+    // the main process
+    memory { memGb(Math.max(24.0, (params.longreads ? 4 * Math.min(genomeGb(genome), 8.0) : (useRustar() ? 32 : 2) * genomeGb(genome)) + 16), task.attempt) }
 
     input:
         tuple val(species), path(genome), path(runlist),
@@ -208,8 +235,11 @@ process VARUS_RUN {
     def profitCond  = params.varus_profit_condition ? '--profit-condition' : ''
     def parallelDl  = params.varus_parallel_downloads ?: 6
     def mergeEvery  = params.varus_merge_every != null ? params.varus_merge_every : 100
+    checkAligner()
     def longArgs    = params.longreads ? '--longreads' : ''
-    def indexPath   = params.longreads ? "${index_dir}/mm2idx.mmi" : "${index_dir}/hisatidx"
+    def indexPath   = params.longreads ? "${index_dir}/mm2idx.mmi" : "${index_dir}/${indexPrefix()}"
+    def alignerArg  = useRustar() ? '--aligner rustar' : ''
+    def minIntron   = params.varus_min_intron_len ? "--min-intron-len ${params.varus_min_intron_len}" : ''
     def useLogan    = params.varus_logan ? true : false
     def loganTop    = params.varus_logan_top ?: 0
     def keepBam     = params.varus_keep_bam ? '--keep-bam' : ''
@@ -244,7 +274,7 @@ process VARUS_RUN {
         --seed ${seed} \\
         --parallel-downloads ${parallelDl} \\
         --merge-every ${mergeEvery} \\
-        ${bootstrap} ${profitCond} ${longArgs} ${keepBam} \$LOGAN_ARGS
+        ${bootstrap} ${profitCond} ${longArgs} ${alignerArg} ${minIntron} ${keepBam} \$LOGAN_ARGS
     rc=\$?
     set -e
     if [ "\$rc" = "3" ]; then

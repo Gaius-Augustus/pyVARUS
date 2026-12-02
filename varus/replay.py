@@ -3,7 +3,8 @@
 Reads ``VARUS.manifest.tsv`` and ``VARUS.splicedb.log.gz`` (see
 :mod:`varus.provenance`), downloads the same spot ranges from SRA again,
 aligns each batch against the splice-site DB version it was aligned with in
-the original run, with the aligner thread count of the original run (HISAT2
+the original run, with the aligner (HISAT2, rustar or minimap2), the
+``--min-intron-len`` and the aligner thread count of the original run (HISAT2
 2.2 places some reads differently with a different ``-p``), and merges the
 batch BAMs into ``VARUS.bam``.
 
@@ -31,10 +32,16 @@ from varus import __version__
 from varus.assemble import EXIT_ASSEMBLY_FAILED, assemble_bam
 from varus.citations import write_citations
 from varus.align import (
+    SHORT_READ_ALIGNERS,
     align_batch_hisat2,
     align_batch_minimap2,
+    align_batch_rustar,
     count_minimap2_quality,
     parse_hisat2_log,
+    parse_star_log,
+    prune_sjdb_indexes,
+    rustar_index_ok,
+    sjdb_index_dir,
 )
 from varus.download import download_batch
 from varus.localreads import (
@@ -44,6 +51,7 @@ from varus.merge import merge_bams
 from varus.provenance import (
     SPLICE_LOG_NAME,
     SpliceDBSnapshots,
+    aligner_version,
     file_md5,
     read_manifest,
     tool_version,
@@ -134,12 +142,38 @@ def _check_versions(header: dict) -> None:
         log.warning("Manifest written by varus %s, replaying with %s",
                     header["varus_version"], __version__)
     aligner = header.get("aligner", "hisat2")
-    for key, exe in (("aligner_version", aligner), ("samtools_version", "samtools")):
+    for key, exe, have in (("aligner_version", aligner, aligner_version(aligner)),
+                           ("samtools_version", "samtools", tool_version("samtools"))):
         want = header.get(key)
-        have = tool_version(exe)
         if want and have != want:
             log.warning("%s version differs: manifest '%s', here '%s'; alignments may "
                         "differ slightly", exe, want, have)
+
+
+def _short_read_setup(cfg: ReplayConfig, header: dict):
+    """``(aligner, min_intron_len)`` of a short-read run, from the manifest.
+
+    Manifests written before pyVARUS could align with rustar have neither
+    key: HISAT2 with its default intron length.
+    """
+    aligner = header.get("aligner") or "hisat2"
+    if aligner not in SHORT_READ_ALIGNERS:
+        raise SystemExit(f"{cfg.manifest}: unknown aligner '{aligner}' (this varus "
+                         f"knows {', '.join(SHORT_READ_ALIGNERS)})")
+    if aligner == "rustar" and not rustar_index_ok(cfg.index):
+        raise SystemExit(
+            f"{cfg.index} is not a rustar index directory. The original run aligned "
+            "with rustar; build the index with `varus index --aligner rustar` and "
+            "pass its directory (.../rustaridx) as --index.")
+    return aligner, _min_intron_len(header)
+
+
+def _min_intron_len(header: dict) -> Optional[int]:
+    val = header.get("min_intron_len", "")
+    try:
+        return int(val) if val != "" else None
+    except ValueError:
+        return None
 
 
 def replay(cfg: ReplayConfig) -> int:
@@ -160,6 +194,12 @@ def replay(cfg: ReplayConfig) -> int:
 
     _check_genome(cfg, header)
     _check_versions(header)
+    aligner, min_intron_len = (
+        ("minimap2", _min_intron_len(header)) if longreads
+        else _short_read_setup(cfg, header))
+    rustar = aligner == "rustar"
+    db_name = ("intronDB.junc.bed" if longreads
+               else "intronDB.sjdb.tsv" if rustar else "intronDB.splice_sites")
     batch_size = int(header.get("batch_size") or 0)
     min_mapq = int(header.get("min_mapq") or (1 if longreads else 60))
 
@@ -167,6 +207,7 @@ def replay(cfg: ReplayConfig) -> int:
     outdir.mkdir(parents=True, exist_ok=True)
     work = outdir / "replay"
     work.mkdir(exist_ok=True)
+    sjdb_root = work / "rustar_sjdb"   # rustar index with the DB version inserted
     K = max(1, int(cfg.parallel_downloads))
     log.info("Replaying %d downloads (%s batches) from %s", len(rows),
              header.get("batches", "?"), cfg.manifest)
@@ -204,8 +245,7 @@ def replay(cfg: ReplayConfig) -> int:
                 continue
             db = None
             if snaps is not None and r["db_version"] > 0:
-                db = snaps.write(r["db_version"], paths.batch_dir / (
-                    "intronDB.junc.bed" if longreads else "intronDB.splice_sites"))
+                db = snaps.write(r["db_version"], paths.batch_dir / db_name)
             try:
                 if longreads:
                     res = align_batch_minimap2(
@@ -217,12 +257,25 @@ def replay(cfg: ReplayConfig) -> int:
                 else:
                     spots = batch_size if r["n_batches"] == 1 and batch_size else (
                         r["x"] - r["n"] + 1)
-                    res = align_batch_hisat2(
-                        r1=paths.r1, r2=paths.r2, index_prefix=cfg.index,
-                        batch_dir=paths.batch_dir, threads=r["align_threads"], intron_db=db,
-                        sort_threads=_sort_threads(cfg.threads),
-                    )
-                    uniq = parse_hisat2_log(res.log, batch_size=spots)["uniq_pct"]
+                    if rustar:
+                        # one junction insertion per DB version, as in the run
+                        sjdb_index = (sjdb_index_dir(sjdb_root, r["db_version"])
+                                      if db is not None else None)
+                        res = align_batch_rustar(
+                            r1=paths.r1, r2=paths.r2, index_dir=cfg.index,
+                            batch_dir=paths.batch_dir, threads=r["align_threads"],
+                            sjdb=db, sjdb_index=sjdb_index, min_intron_len=min_intron_len,
+                        )
+                        prune_sjdb_indexes(sjdb_root, keep=sjdb_index)
+                        uniq = parse_star_log(res.log, batch_size=spots)["uniq_pct"]
+                    else:
+                        res = align_batch_hisat2(
+                            r1=paths.r1, r2=paths.r2, index_prefix=cfg.index,
+                            batch_dir=paths.batch_dir, threads=r["align_threads"],
+                            intron_db=db, sort_threads=_sort_threads(cfg.threads),
+                            min_intron_len=min_intron_len,
+                        )
+                        uniq = parse_hisat2_log(res.log, batch_size=spots)["uniq_pct"]
             except RuntimeError as e:
                 log.error("batch %d (%s %d-%d): alignment failed: %s",
                           r["batch"], r["accession"], r["n"], r["x"], e)
@@ -244,6 +297,7 @@ def replay(cfg: ReplayConfig) -> int:
                 _remove(bams, cfg.keep_batches)
                 bams = []
 
+    prune_sjdb_indexes(sjdb_root)
     inputs = parts + bams
     complete = not missing
     name = "VARUS.bam" if complete else "VARUS.incomplete.bam"
@@ -273,7 +327,8 @@ def _assemble(cfg: ReplayConfig, header: dict, bam: Path, longreads: bool) -> in
     """stringtie.gtf and hints.gff of the rebuilt BAM, compared with the original."""
     threads = int(header.get("stringtie_threads") or cfg.threads)
     try:
-        got = assemble_bam(bam, cfg.genome, cfg.outdir, longreads=longreads, threads=threads)
+        got = assemble_bam(bam, cfg.genome, cfg.outdir, longreads=longreads, threads=threads,
+                           min_intron_len=_min_intron_len(header))
     except (RuntimeError, OSError, ValueError) as e:
         log.error("Assembly of %s failed: %s", bam, e)
         return EXIT_ASSEMBLY_FAILED
@@ -285,7 +340,8 @@ def _assemble(cfg: ReplayConfig, header: dict, bam: Path, longreads: bool) -> in
             log.warning("%s differs from the original run's (fingerprint %s, original "
                         "%s)", name, got[key], header[key])
     write_citations(cfg.outdir, mode="longreads" if longreads else "shortreads",
-                    logan=header.get("logan") == "1", subcommand="replay")
+                    logan=header.get("logan") == "1", subcommand="replay",
+                    aligner=header.get("aligner") or "hisat2")
     return 0
 
 

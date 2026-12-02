@@ -4,6 +4,49 @@ All notable changes to VARUS are documented in this file.
 
 ## [Unreleased]
 
+### Added (introns shorter than 20 bp: `--aligner rustar`, `--min-intron-len`)
+
+- Species such as *Stentor coeruleus* have introns of 15 and 16 bp. A run
+  found none of them: HISAT2 does not align introns below 20 bp (and
+  refuses a lower `--min-intronlen`), and `hints.gff` followed bam2hints'
+  rule that an intron is at least 32 bp long and that a read with a gap of
+  15 to 31 bp is left out.
+- `varus index --aligner rustar` and `varus run --aligner rustar` use
+  [rustar-aligner](https://github.com/scverse/rustar-aligner) 0.2.0, a Rust
+  reimplementation of STAR, for the short reads instead of HISAT2 (the
+  default).
+  The index is a directory (`rustaridx`); `--genomeSAindexNbases` and
+  `--genomeChrBinNbits` are set from the genome length and the number of
+  sequences. `--aligner rustar` cannot be combined with `--longreads`, and
+  an index of the other aligner is refused at start.
+- `varus run --min-intron-len N` sets the shortest intron for the aligner
+  (HISAT2 `--min-intronlen`, rustar `--alignIntronMin`) and for `hints.gff`
+  (introns from `N` bp on; gaps below `N`, at most 14 bp, are closed as
+  deletions). Below 20 it needs `--aligner rustar`. Without the option
+  nothing changes: HISAT2 20, rustar 21, `hints.gff` 32. `varus assemble`
+  has the same option and otherwise reads the value from the run's
+  manifest.
+- On simulated reads from a genome with 1,195 introns of 15 and 16 bp,
+  `--aligner rustar --min-intron-len 15` put 1,193 of them into `hints.gff`
+  and into `stringtie.gtf`; the default run put in none (2026-12-02; see
+  README). No gene prediction benchmark on a real genome has been done.
+- Splice-site feedback with rustar: known junctions have to be inserted
+  into the index (about 1 ms per junction). The index with the junctions
+  inserted is saved in `<outdir>/rustar_sjdb/` and reused, and a new DB
+  version (`intronDB.sjdb.tsv`) is written only when the DB has grown by
+  20 %. Each batch is still aligned with a DB version that the manifest and
+  `VARUS.splicedb.log.gz` record.
+- `VARUS.manifest.tsv` records `#aligner=rustar`, the rustar version with
+  its commit and `#min_intron_len=`; `varus replay` uses the same aligner
+  and intron length. Manifests of older runs replay as before.
+- `CITATIONS.md` lists rustar-aligner and STAR instead of HISAT2 for a
+  rustar run.
+- The container includes `rustar-aligner` (copied from
+  `gaiusaugustus/rustar:0.2.0-32fbbc1`, the image BRAKER4 builds).
+- Nextflow: `--varus_aligner` (`hisat2` or `rustar`) and
+  `--varus_min_intron_len`; the memory of `VARUS_INDEX` and `VARUS_RUN`
+  follows the aligner.
+
 ## [2.1.3] -- 2026-11-13
 
 ### Fixed (version string)

@@ -1,8 +1,8 @@
 # pyVARUS: online sampling of complementary RNA-seq reads from NCBI SRA
 # (and Logan contigs) for genome annotation.
 #
-# Includes: pyVARUS [align], HISAT2, minimap2, samtools, sra-tools, zstd,
-# StringTie 3.0.3, procps (ps)
+# Includes: pyVARUS [align], HISAT2, rustar-aligner 0.2.0, minimap2, samtools,
+# sra-tools, zstd, StringTie 3.0.3, procps (ps)
 #
 # The image is built from the checked-out source tree, not from a git clone,
 # so it contains exactly the commit you build from. Build context is the
@@ -19,6 +19,14 @@
 #   varus index genome.fa --outdir /out --threads 8
 #   varus run "Genus species" genome.fa --runlist /out/runlist.tsv \
 #       --index /out/genome_index --outdir /out --threads 8
+
+# rustar-aligner (`varus run --aligner rustar`): upstream publishes no
+# versioned release or bioconda package, so the binary comes from the image
+# BRAKER4 builds at a pinned commit (BRAKER4 containers/rustar/: Debian
+# bookworm, baseline x86-64, glibc only). A new rustar version means a new
+# tag here and a new version in the smoke test below.
+ARG RUSTAR_IMAGE=gaiusaugustus/rustar:0.2.0-32fbbc1
+FROM ${RUSTAR_IMAGE} AS rustar
 
 FROM mambaorg/micromamba:1.5.8
 
@@ -53,6 +61,13 @@ RUN python -c "import urllib.request as u; u.urlretrieve('https://github.com/gpe
     ln -s /opt/stringtie-${STRINGTIE_VERSION}.Linux_x86_64/stringtie /usr/local/bin/stringtie && \
     rm /tmp/stringtie.tgz
 
+# rustar-aligner with the licence files a binary distribution has to carry
+# (MIT licence, ported code, linked crates).
+COPY --from=rustar /usr/local/bin/rustar-aligner /usr/local/bin/rustar-aligner
+COPY --from=rustar /usr/share/doc/rustar-aligner /usr/share/doc/rustar-aligner
+ARG RUSTAR_COMMIT=32fbbc1
+RUN rustar-aligner --version && rustar-aligner --version | grep -q "${RUSTAR_COMMIT}"
+
 # pyVARUS with the [align] extra (pysam for intron extraction from BAM).
 COPY pyproject.toml README.md LICENSE /tmp/pyvarus/
 COPY varus /tmp/pyvarus/varus
@@ -66,7 +81,7 @@ LABEL org.opencontainers.image.source="https://github.com/Gaius-Augustus/pyVARUS
 # Smoke test: entry point and every external binary pyVARUS calls.
 RUN varus --help > /dev/null && \
     python -c "import pysam, zstandard, pyfaidx, Bio, numpy" && \
-    for b in hisat2 hisat2-build minimap2 samtools fastq-dump zstd stringtie; do \
+    for b in hisat2 hisat2-build rustar-aligner minimap2 samtools fastq-dump zstd stringtie; do \
         command -v "$b" > /dev/null || { echo "missing: $b"; exit 1; }; \
     done && \
     [ "$(stringtie --version)" = "${STRINGTIE_VERSION}" ]

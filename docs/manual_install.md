@@ -14,6 +14,7 @@ These are *not* installed by `pip` and must be on `PATH` before you run pyVARUS.
 | Tool | Used by | Required? |
 |---|---|---|
 | `hisat2`, `hisat2-build` | `varus index`, `varus run` (short reads) | required unless using `--longreads` |
+| `rustar-aligner` 0.2.0 | `varus index --aligner rustar`, `varus run --aligner rustar` (short reads with introns below 20 bp) | only for `--aligner rustar` |
 | `minimap2` | `varus run --logan` (Logan pre-screen), `varus logan`, `varus index --longreads`, `varus run --longreads` | required for `--logan` and `--longreads` |
 | `samtools` (>= 1.17) | `varus run` (sort, merge, index) | required |
 | `fastq-dump` ([sra-toolkit](https://github.com/ncbi/sra-tools)) | `varus run` (downloads from SRA) | required |
@@ -41,6 +42,28 @@ StringTie 3.0.3 (the release binary, as in the container and in Paludamentum):
 wget https://github.com/gpertea/stringtie/releases/download/v3.0.3/stringtie-3.0.3.Linux_x86_64.tar.gz
 tar xzf stringtie-3.0.3.Linux_x86_64.tar.gz
 export PATH="$PWD/stringtie-3.0.3.Linux_x86_64:$PATH"
+```
+
+rustar-aligner (only for `--aligner rustar`) has no versioned release and
+no conda package. The pyVARUS container includes it. Without the container,
+build the commit that the container uses (Rust 1.89 or newer):
+
+```sh
+git clone https://github.com/scverse/rustar-aligner.git
+cd rustar-aligner
+git checkout 32fbbc13f6355675dfe87bcced2df04c855ffdd4
+cargo build --release --locked
+export PATH="$PWD/target/release:$PATH"
+rustar-aligner --version    # rustar-aligner 0.2.0
+```
+
+Or copy the binary out of the image that the container takes it from (it
+needs only glibc, as on Debian 12 or Ubuntu 22.04 and newer):
+
+```sh
+singularity pull rustar.sif docker://gaiusaugustus/rustar:0.2.0-32fbbc1
+singularity exec rustar.sif cat /usr/local/bin/rustar-aligner > rustar-aligner
+chmod +x rustar-aligner     # then move it to a directory on PATH
 ```
 
 Then disable the NCBI cache as described in the
