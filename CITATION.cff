@@ -13,7 +13,7 @@ authors:
     given-names: Katharina J.
   - family-names: Gabriel
     given-names: Lars
-version: 2.2.0
+version: 2.2.1
 date-released: 2026-12-02
 repository-code: "https://github.com/Gaius-Augustus/pyVARUS"
 license: GPL-3.0-or-later

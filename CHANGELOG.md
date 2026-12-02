@@ -4,6 +4,8 @@ All notable changes to VARUS are documented in this file.
 
 ## [Unreleased]
 
+## [2.2.1] -- 2026-12-02
+
 ### Fixed (Nextflow pipeline)
 
 - `nextflow run nextflow/main.nf` without `--varus_logan true` stopped
