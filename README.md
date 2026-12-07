@@ -621,7 +621,7 @@ own maximum:
 longest intron you expect. rustar searches the whole window up to its
 maximum for every read, which on a chromosome-level genome takes most of
 its run time, and a wide window lets every aligner report spurious long
-introns. Measured on 200,000 read pairs, one pass, 16 threads,
+introns. Measured on 2026-12-07 on 200,000 read pairs, one pass, 16 threads,
 rustar-aligner 0.2.0:
 
 | genome | rustar, default | rustar, `--max-intron-len 20000` |

@@ -4,6 +4,8 @@ All notable changes to VARUS are documented in this file.
 
 ## [Unreleased]
 
+## [2.3.0] -- 2026-12-07
+
 ### Added (`--max-intron-len`)
 
 - `varus run --max-intron-len N` sets the longest intron for the aligner
@@ -15,7 +17,7 @@ All notable changes to VARUS are documented in this file.
   rustar 589,824, minimap2 200,000 (Logan pre-screen 20,000), `hints.gff`
   350,000.
 - rustar-aligner 0.2.0 searches its whole window (589,824 bp) for every
-  read unless `--alignIntronMax` is set. On 200,000 read pairs (16
+  read unless `--alignIntronMax` is set. On 200,000 read pairs (2026-12-07, 16
   threads) it took 242 s with its default and 10 to 11 s with 20,000 on
   the *Stentor coeruleus* genome, 290 s and 28 s on *Paramecium bursaria*;
   the junctions up to 100 bp (all introns of these species) were the same,
