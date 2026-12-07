@@ -7,8 +7,8 @@
     preset, the version of the splice-site DB the batch was aligned with and
     the aligner's thread count (HISAT2 places some reads differently with a
     different ``-p``). The header records the varus and tool versions, the
-    short-read aligner (``hisat2`` or ``rustar``), ``--min-intron-len``, the
-    genome's MD5 and the command line.
+    short-read aligner (``hisat2`` or ``rustar``), ``--min-intron-len`` and
+    ``--max-intron-len``, the genome's MD5 and the command line.
 
 ``VARUS.splicedb.log.gz``
     Every change of the aligner's splice-site DB (``intronDB.splice_sites``,

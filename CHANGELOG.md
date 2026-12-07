@@ -4,6 +4,32 @@ All notable changes to VARUS are documented in this file.
 
 ## [Unreleased]
 
+### Added (`--max-intron-len`)
+
+- `varus run --max-intron-len N` sets the longest intron for the aligner
+  (HISAT2 `--max-intronlen`; rustar `--alignIntronMax` and
+  `--alignMatesGapMax`; minimap2 `-G` with `--longreads` and in the Logan
+  pre-screen of `varus run --logan`) and for `hints.gff` (introns up to `N`
+  bp, bam2hints `--maxintronlen`). `N` must be at least 20 and greater than
+  `--min-intron-len`. Without the option nothing changes: HISAT2 500,000,
+  rustar 589,824, minimap2 200,000 (Logan pre-screen 20,000), `hints.gff`
+  350,000.
+- rustar-aligner 0.2.0 searches its whole window (589,824 bp) for every
+  read unless `--alignIntronMax` is set. On 200,000 read pairs (16
+  threads) it took 242 s with its default and 10 to 11 s with 20,000 on
+  the *Stentor coeruleus* genome, 290 s and 28 s on *Paramecium bursaria*;
+  the junctions up to 100 bp (all introns of these species) were the same,
+  the default only added junctions longer than 20 kb. HISAT2 was hardly
+  slower without a limit (8 s against 6 s) but aligned more than 1,100
+  junctions longer than 20 kb in the *S. coeruleus* pairs.
+- `VARUS.manifest.tsv` records `#max_intron_len=`; `varus replay` aligns and
+  writes `hints.gff` with it. `varus assemble` reads it from the manifest
+  and has its own `--max-intron-len`; `VARUS.assembly.tsv` records
+  `#hints_max_intron_len=`. Manifests of older runs replay as before.
+- Nextflow: `--varus_max_intron_len`, passed to `varus run --max-intron-len`
+  and to `varus logan --max-intron`; a wrong value is reported before the
+  first task starts.
+
 ## [2.2.1] -- 2026-12-02
 
 ### Fixed (Nextflow pipeline)

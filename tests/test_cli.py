@@ -103,12 +103,13 @@ def test_run_parser_logan_and_bam_defaults(tmp_path):
         cli.build_parser().parse_args(base + ["--drop-bam"])
 
 
-def _prescreen_args(tmp_path, longreads=False):
+def _prescreen_args(tmp_path, longreads=False, max_intron_len=None):
     from types import SimpleNamespace
     args = SimpleNamespace(runlist=tmp_path / "Runlist.tsv", longreads=longreads)
     cfg = SimpleNamespace(
         genome=tmp_path / "genome.fa", outdir=tmp_path, index_prefix=tmp_path / "idx",
         threads=4, tile_size=5000, batch_size=50_000, logan_prior_batches=1.0, seed=None,
+        max_intron_len=max_intron_len,
     )
     return args, cfg
 

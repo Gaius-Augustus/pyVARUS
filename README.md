@@ -173,7 +173,7 @@ runs by their Logan contigs, see
 | `Coverage.csv` | UMR count per 5 kb tile |
 | `RunStatistics.csv` | per-run summary (downloads, UMR%, bad-quality flag) |
 | `BatchTimings.tsv` | per-batch wall time by phase (download, align, scan, DB, estimator) |
-| **`VARUS.manifest.tsv`** | **archive this:** every batch in `VARUS.bam` (SRA run, spot range, splice-DB version, aligner threads), the aligner and `--min-intron-len`, tool versions, genome MD5, command line |
+| **`VARUS.manifest.tsv`** | **archive this:** every batch in `VARUS.bam` (SRA run, spot range, splice-DB version, aligner threads), the aligner, `--min-intron-len` and `--max-intron-len`, tool versions, genome MD5, command line |
 | **`VARUS.splicedb.log.gz`** | **archive this:** every version of the aligner's splice-site DB |
 | `CITATIONS.md` | what to cite for this run: the references of the tools and data it used (HISAT2, rustar with STAR, or minimap2; StringTie; Logan with `--logan`), each with its DOI, and the same as BibTeX. `varus replay` and `varus assemble` write it as well |
 
@@ -246,8 +246,8 @@ about 1 % of the records of a 50 000-pair batch differ between `-p 13` and
 `--threads` says; `--threads` only sets sorting and merging. No sampling happens; the read set is fixed by
 the manifest. For a `--longreads` run, pass the minimap2 `.mmi` from `varus
 index --longreads` as `--index`; for a run with `--aligner rustar`, the
-directory from `varus index --aligner rustar`. The aligner and
-`--min-intron-len` are taken from the manifest.
+directory from `varus index --aligner rustar`. The aligner,
+`--min-intron-len` and `--max-intron-len` are taken from the manifest.
 
 What to expect:
 
@@ -290,6 +290,7 @@ the expert options below.
 | `--longreads` | off | align with minimap2 (long-read RNA-seq); see [below](#long-read-rna-seq---longreads) |
 | `--aligner` | `hisat2` | short-read aligner: `hisat2` or `rustar`; `--index` must be an index of the same aligner; see [Species with very short introns](#species-with-very-short-introns---aligner-rustar---min-intron-len) |
 | `--min-intron-len N` | aligner's own | shortest intron in bp, for the aligner and for `hints.gff`; below 20 it needs `--aligner rustar`; see [Species with very short introns](#species-with-very-short-introns---aligner-rustar---min-intron-len) |
+| `--max-intron-len N` | aligner's own | longest intron in bp, for the aligner (minimap2 too, also in the Logan pre-screen) and for `hints.gff`; at least 20 and greater than `--min-intron-len`; see [Longest intron](#longest-intron---max-intron-len) |
 | `--logan` | off | run the Logan pre-screen first (see [below](#logan-pre-screen-varus-logan)) |
 | `--keep-bam` | off | keep `VARUS.bam`; by default it is deleted once `stringtie.gtf` and `hints.gff` are written (see [Assembly for Paludamentum](#assembly-for-paludamentum-stringtiegtf-hintsgff)) |
 
@@ -398,7 +399,8 @@ What it does:
    BioProjects, and checks Logan availability with HTTP `HEAD` (cached;
    see [Candidates](#candidates-how-many-runs-logan-screens));
 2. streams the contigs over `--download-workers` (8) connections, aligns
-   them with `minimap2 -ax splice --secondary=no` in chunks of
+   them with `minimap2 -ax splice --secondary=no -G 20000` (`--max-intron`;
+   inside `varus run --logan` the run's `--max-intron-len`, if set) in chunks of
    `--chunk-runs` (25) runs, and records per run the 5-kb tiles covered and
    the introns found (weighted by the contigs' `ka:f` abundance, capped).
    Each chunk is split into `--align-groups` minimap2 processes (one per
@@ -530,11 +532,12 @@ varus runlist "Stentor coeruleus" --outdir Sc/ --email you@host
 # 2. Build a rustar index (a directory) instead of a HISAT2 index
 varus index   genome.fa --outdir Sc/genome/ --threads 8 --aligner rustar
 
-# 3. Run with rustar and the shortest intron of the species
+# 3. Run with rustar and the shortest and longest intron of the species
 varus run     "Stentor coeruleus" genome.fa             \
               --runlist Sc/Runlist.tsv                  \
               --index   Sc/genome/rustaridx             \
               --aligner rustar --min-intron-len 15      \
+              --max-intron-len 20000                    \
               --max-batches 1000 --threads 8 --outdir Sc/
 ```
 
@@ -599,6 +602,48 @@ What differs from the HISAT2 path:
   such option.
 - `varus assemble` reads `--min-intron-len` from the manifest next to the
   BAM, and takes its own `--min-intron-len` to override it.
+
+### Longest intron (`--max-intron-len`)
+
+`--max-intron-len N` sets the longest intron, in bp. It is passed to every
+aligner of the run and to the hint extraction; without it each keeps its
+own maximum:
+
+| | with `--max-intron-len N` | without |
+|---|---|---|
+| HISAT2 | `--max-intronlen N` | 500,000 |
+| rustar | `--alignIntronMax N --alignMatesGapMax N` (longest intron and longest gap between the mates) | 589,824 for both (`(2^winBinNbits) * winAnchorDistNbins`) |
+| minimap2 (`--longreads`) | `-G N` | 200,000 |
+| minimap2 in the Logan pre-screen of `varus run --logan` | `-G N` | 20,000 |
+| `hints.gff` | introns up to `N` bp; a read with a longer gap is left out (bam2hints `--maxintronlen`) | 350,000 |
+
+`N` must be at least 20 and greater than `--min-intron-len`. Set it to the
+longest intron you expect. rustar searches the whole window up to its
+maximum for every read, which on a chromosome-level genome takes most of
+its run time, and a wide window lets every aligner report spurious long
+introns. Measured on 200,000 read pairs, one pass, 16 threads,
+rustar-aligner 0.2.0:
+
+| genome | rustar, default | rustar, `--max-intron-len 20000` |
+|---|---|---|
+| *Stentor coeruleus* | 242 s | 10–11 s |
+| *Paramecium bursaria* | 290 s | 28 s |
+
+All introns of these two species are at most 100 bp long. The junctions up
+to 100 bp were the same with and without the limit; without it rustar
+added only junctions longer than 20 kb. HISAT2 was hardly slower without a
+limit (8 s against 6 s), but aligned more than 1,100 junctions longer than
+20 kb in the 200,000 *S. coeruleus* pairs; with the limit there are none.
+
+- The Logan contigs seed the splice-site DB. Inside `varus run --logan`
+  they are aligned with the same limit, so the DB holds no intron that the
+  run excludes. Run separately, `varus logan --max-intron N` sets it.
+- The manifest records `--max-intron-len`; `varus replay` aligns and
+  writes `hints.gff` with it, and `varus assemble` reads it from the
+  manifest next to the BAM and takes its own `--max-intron-len` to
+  override it for `hints.gff`.
+- StringTie has no such option; it assembles the introns that the aligner
+  wrote.
 
 ### Sampling from local FASTQ files (`--fastq`)
 
@@ -684,6 +729,7 @@ pipeline runs `VARUS_RUNLIST`, `VARUS_INDEX`, `VARUS_LOGAN` (only with
 | `--longreads` | false | switch to minimap2 + restrict the SRA query to PacBio/ONT only (preset auto-selected per run); without it those platforms are excluded |
 | `--varus_aligner` | `hisat2` | short-read aligner, `hisat2` or `rustar` (`varus index` and `varus run --aligner`); see [Species with very short introns](#species-with-very-short-introns---aligner-rustar---min-intron-len) |
 | `--varus_min_intron_len` | -- | passed to `varus run --min-intron-len`; below 20 it needs `--varus_aligner rustar` |
+| `--varus_max_intron_len` | -- | passed to `varus run --max-intron-len` and, with `--varus_logan true`, to `varus logan --max-intron`; at least 20 and greater than `--varus_min_intron_len`; see [Longest intron](#longest-intron---max-intron-len) |
 | `--varus_keep_bam` | false | keep and publish `VARUS.bam` (`varus run --keep-bam`); by default `varus run` deletes it after the assembly. Keep it to combine a short- and a long-read run with `varus assemble` |
 
 `VARUS_RUN` publishes `stringtie.gtf` and `hints.gff` (the Paludamentum

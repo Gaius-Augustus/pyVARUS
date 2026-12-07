@@ -98,18 +98,31 @@ def _min_intron_arg(value: str) -> int:
     return n
 
 
+def _max_intron_arg(value: str) -> int:
+    from varus.align import SHORTEST_MAX_INTRON_LEN
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {value!r}")
+    if n < SHORTEST_MAX_INTRON_LEN:
+        raise argparse.ArgumentTypeError(f"must be at least {SHORTEST_MAX_INTRON_LEN}")
+    return n
+
+
 def check_aligner_args(aligner: str, longreads: bool,
-                       min_intron_len: Optional[int] = None) -> None:
+                       min_intron_len: Optional[int] = None,
+                       max_intron_len: Optional[int] = None) -> None:
     """Exit with a message if the aligner options do not fit together."""
-    from varus.align import check_min_intron_len
+    from varus.align import check_max_intron_len, check_min_intron_len
     if longreads and aligner != "hisat2":
         raise SystemExit(f"--aligner {aligner} is a short-read aligner; --longreads "
                          "always aligns with minimap2. Drop one of the two.")
-    if not longreads:
-        try:
+    try:
+        if not longreads:
             check_min_intron_len(aligner, min_intron_len)
-        except ValueError as e:
-            raise SystemExit(str(e))
+        check_max_intron_len(max_intron_len, min_intron_len)
+    except ValueError as e:
+        raise SystemExit(str(e))
 
 
 def check_index(aligner: str, longreads: bool, index: Path) -> None:
@@ -233,6 +246,19 @@ def _add_run(sub: argparse._SubParsersAction) -> None:
                         "Below 20 this needs --aligner rustar. Default: the aligner's "
                         "own minimum (HISAT2 20, rustar 21) and introns from 32 bp "
                         "in hints.gff, as bam2hints reports them.")
+    p.add_argument("--max-intron-len", type=_max_intron_arg, default=None, metavar="N",
+                   help="Longest intron, in bp (at least 20, greater than "
+                        "--min-intron-len): passed to the aligner (HISAT2 "
+                        "--max-intronlen, rustar --alignIntronMax and "
+                        "--alignMatesGapMax, minimap2 -G with --longreads and in the "
+                        "Logan pre-screen) and to the hint extraction (hints.gff). "
+                        "Set it to the longest intron you expect, e.g. 20000: rustar "
+                        "then searches a smaller window for every read (10 to 20 "
+                        "times faster on chromosome-level genomes), and no aligner "
+                        "reports longer, spurious introns. Default: the aligner's "
+                        "own maximum (HISAT2 500000, rustar 589824, minimap2 200000, "
+                        "Logan pre-screen 20000) and introns up to 350000 bp in "
+                        "hints.gff, as bam2hints reports them.")
     p.add_argument("--logan", action=argparse.BooleanOptionalAction, default=False,
                    help="Run the Logan pre-screen before the first download (or "
                         "reuse <outdir>/logan/ if `varus logan` already wrote it); "
@@ -394,6 +420,11 @@ def _add_assemble(sub: argparse._SubParsersAction) -> None:
                         "--min-intron-len of the VARUS run, from the manifest next "
                         "to the BAM; 32 if that run did not set it). Not used with "
                         "both --short and --long, which writes no hints.")
+    p.add_argument("--max-intron-len", type=_max_intron_arg, default=None, metavar="N",
+                   help="Longest intron in hints.gff, in bp (default: the "
+                        "--max-intron-len of the VARUS run, from the manifest next "
+                        "to the BAM; 350000 if that run did not set it). Not used "
+                        "with both --short and --long.")
     add_help_all(p, "checks")
     g = expert_group(p, "expert", "Rarely needed.")
     g.add_argument("--skip-genome-check", action="store_true",
@@ -431,6 +462,10 @@ def logan_prescreen(args: argparse.Namespace, cfg) -> Optional[Path]:
         prior_batches=cfg.logan_prior_batches,
         seed=cfg.seed if cfg.seed is not None else 1,
     )
+    if cfg.max_intron_len is not None:
+        # minimap2 -G of the contig alignment; the Logan introns seed the
+        # splice-site DB, which must not hold introns the run excludes
+        lcfg.max_intron = cfg.max_intron_len
     log.info("Logan pre-screen: aligning candidate runs' contigs to %s", cfg.genome)
     rc = run_logan(lcfg)
     if rc == 0:
@@ -527,6 +562,7 @@ def main(argv: list[str] | None = None) -> int:
             command=" ".join(shlex.quote(a) for a in ["varus"] + list(
                 sys.argv[1:] if argv is None else argv)),
             min_intron_len=args.min_intron_len,
+            max_intron_len=args.max_intron_len,
         )
 
     if args.cmd == "replay":
@@ -559,7 +595,8 @@ def main(argv: list[str] | None = None) -> int:
         import random
 
         require_stringtie()   # needed at the end; fail before hours of sampling
-        check_aligner_args(args.aligner, args.longreads, args.min_intron_len)
+        check_aligner_args(args.aligner, args.longreads, args.min_intron_len,
+                           args.max_intron_len)
         check_index(args.aligner, args.longreads, args.index)
         if args.aligner == "rustar":
             from varus.align import RUSTAR_EXE
@@ -613,6 +650,7 @@ def main(argv: list[str] | None = None) -> int:
             longreads=args.longreads,
             aligner=args.aligner,
             min_intron_len=args.min_intron_len,
+            max_intron_len=args.max_intron_len,
             min_mapq=min_mapq,
             drop_bam=not args.keep_bam,
             lambda_=float(advanced.get("lambda", 3.0)),
