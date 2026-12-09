@@ -246,6 +246,11 @@ class VARUSConfig:
     # (hints.gff). None = the defaults of each: HISAT2 20, rustar 21,
     # hints 32 (bam2hints).
     min_intron_len: Optional[int] = None
+    # Longest intron: passed to the aligner (HISAT2 --max-intronlen, rustar
+    # --alignIntronMax and --alignMatesGapMax, minimap2 -G) and to the hint
+    # extraction. None = the defaults of each: HISAT2 500,000, rustar
+    # 589,824 (its whole search window), minimap2 200,000, hints 350,000.
+    max_intron_len: Optional[int] = None
     # Uniqueness MAPQ threshold for the quality gate. HISAT2 unique-mappers
     # all carry MAPQ=60, so this gate is effectively a no-op there; minimap2
     # emits a wider distribution, where MAPQ ≥ 1 excludes only ambiguous reads.
@@ -1515,6 +1520,7 @@ class Controller:
                     preset=preset,
                     junc_bed=intron_db,
                     sort_threads=_sort_threads(threads),
+                    max_intron_len=self.config.max_intron_len,
                 )
             elif self._rustar:
                 sjdb_index = None
@@ -1529,6 +1535,7 @@ class Controller:
                     sjdb=intron_db,
                     sjdb_index=sjdb_index,
                     min_intron_len=self.config.min_intron_len,
+                    max_intron_len=self.config.max_intron_len,
                 )
                 # Batches are aligned one after the other in the order their
                 # DB version was pinned, so no later batch needs an older index.
@@ -1543,6 +1550,7 @@ class Controller:
                     intron_db=intron_db,
                     sort_threads=_sort_threads(threads),
                     min_intron_len=self.config.min_intron_len,
+                    max_intron_len=self.config.max_intron_len,
                 )
         except RuntimeError as e:
             return _Aligned(t_align=time.monotonic() - t0, error=str(e) or "alignment failed")
@@ -1956,7 +1964,8 @@ class Controller:
         try:
             self._assembly = assemble_bam(bam, Path(cfg.genome), cfg.outdir,
                                           longreads=cfg.longreads, threads=cfg.threads,
-                                          min_intron_len=cfg.min_intron_len)
+                                          min_intron_len=cfg.min_intron_len,
+                                          max_intron_len=cfg.max_intron_len)
         except (RuntimeError, OSError, ValueError) as e:
             log.error("Assembly of %s failed: %s. VARUS.bam is kept. Exit status %d.",
                       bam, e, EXIT_ASSEMBLY_FAILED)
@@ -1989,6 +1998,7 @@ class Controller:
             "aligner": aligner,
             "aligner_version": aligner_version(aligner),
             "min_intron_len": "" if cfg.min_intron_len is None else cfg.min_intron_len,
+            "max_intron_len": "" if cfg.max_intron_len is None else cfg.max_intron_len,
             "samtools_version": tool_version("samtools"),
             "fastq_dump_version": tool_version("fastq-dump"),
             "batch_size": cfg.batch_size,

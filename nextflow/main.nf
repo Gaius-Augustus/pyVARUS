@@ -60,6 +60,12 @@ params.varus_aligner        = (params.containsKey('varus_aligner') && params.var
 // short introns, e.g. 15 for Stentor (below 20 needs varus_aligner = 'rustar').
 // null: the aligner's own minimum and introns from 32 bp in hints.gff.
 params.varus_min_intron_len = (params.containsKey('varus_min_intron_len') ? params.varus_min_intron_len : null)
+// Longest intron in bp (`varus run --max-intron-len`, at least 20 and greater
+// than varus_min_intron_len), e.g. 20000: rustar then searches a smaller
+// window for every read, and no aligner reports longer introns. Also passed to
+// `varus logan --max-intron`. null: the aligner's own maximum and introns up to
+// 350000 bp in hints.gff.
+params.varus_max_intron_len = (params.containsKey('varus_max_intron_len') ? params.varus_max_intron_len : null)
 
 // Keep and publish VARUS.bam (`varus run --keep-bam`). Off: `varus run` deletes it once
 // stringtie.gtf and hints.gff are written (`varus replay` rebuilds it).

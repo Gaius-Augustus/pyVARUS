@@ -36,19 +36,29 @@
 // the index. The factors below assume that this holds for larger genomes,
 // as it does for STAR.
 def genomeGb(genome) { genome.size() / 1e9 }
-// A parent workflow that includes this module need not define the two
-// parameters: unset means HISAT2 and the default intron lengths.
+// A parent workflow that includes this module need not define varus_aligner,
+// varus_min_intron_len and varus_max_intron_len: unset means HISAT2 and the
+// default intron lengths.
 def shortAligner() { params.varus_aligner ?: 'hisat2' }
 def useRustar() { shortAligner() == 'rustar' && !params.longreads }
 def checkAligner() {
     def minIntron = params.varus_min_intron_len
+    def maxIntron = params.varus_max_intron_len
     if (!(shortAligner() in ['hisat2', 'rustar']))
         error "varus_aligner must be 'hisat2' or 'rustar' (got '${shortAligner()}')"
     if (shortAligner() == 'rustar' && params.longreads)
         error "varus_aligner = 'rustar' is a short-read aligner; --longreads aligns with minimap2"
     if (minIntron && (minIntron as int) < 20 && !params.longreads && !useRustar())
         error "varus_min_intron_len ${minIntron}: HISAT2 cannot align introns shorter than 20 bp; set varus_aligner = 'rustar'"
+    if (maxIntron != null) {
+        if (!(maxIntron.toString().isInteger()) || (maxIntron as int) < 20)
+            error "varus_max_intron_len must be an integer of at least 20 (got '${maxIntron}')"
+        if (minIntron && (maxIntron as int) <= (minIntron as int))
+            error "varus_max_intron_len ${maxIntron} must be greater than varus_min_intron_len ${minIntron}"
+    }
 }
+// `varus run --max-intron-len` / `varus logan --max-intron`, or nothing
+def maxIntronArg(String option) { params.varus_max_intron_len != null ? "${option} ${params.varus_max_intron_len}" : '' }
 def indexPrefix() { params.longreads ? 'mm2idx' : (useRustar() ? 'rustaridx' : 'hisatidx') }
 def memGb(double gb, int attempt) { "${Math.ceil(gb * attempt) as long} GB" }
 def hours(double h, int attempt) { "${Math.ceil(h * attempt) as long}h" }
@@ -153,6 +163,7 @@ process VARUS_LOGAN {
     def maxCand   = params.varus_logan_max_candidates ?: 500
     def selectTop = params.varus_logan_select_top     ?: 50
     def mmiArg    = params.longreads ? "--mmi ${index_dir}/mm2idx.mmi" : ''
+    def maxIntron = maxIntronArg('--max-intron')
     """
     set -euo pipefail
     set +e
@@ -162,7 +173,7 @@ process VARUS_LOGAN {
         --threads ${task.cpus} \\
         --max-candidates ${maxCand} \\
         --select-top ${selectTop} \\
-        ${mmiArg}
+        ${mmiArg} ${maxIntron}
     rc=\$?
     set -e
     # exit 3 (nothing accepted) and 4 (Logan unreachable) are not fatal.
@@ -244,6 +255,7 @@ process VARUS_RUN {
     def indexPath   = params.longreads ? "${index_dir}/mm2idx.mmi" : "${index_dir}/${indexPrefix()}"
     def alignerArg  = useRustar() ? '--aligner rustar' : ''
     def minIntron   = params.varus_min_intron_len ? "--min-intron-len ${params.varus_min_intron_len}" : ''
+    def maxIntron   = maxIntronArg('--max-intron-len')
     def useLogan    = params.varus_logan ? true : false
     def loganTop    = params.varus_logan_top ?: 0
     def keepBam     = params.varus_keep_bam ? '--keep-bam' : ''
@@ -278,7 +290,7 @@ process VARUS_RUN {
         --seed ${seed} \\
         --parallel-downloads ${parallelDl} \\
         --merge-every ${mergeEvery} \\
-        ${bootstrap} ${profitCond} ${longArgs} ${alignerArg} ${minIntron} ${keepBam} \$LOGAN_ARGS
+        ${bootstrap} ${profitCond} ${longArgs} ${alignerArg} ${minIntron} ${maxIntron} ${keepBam} \$LOGAN_ARGS
     rc=\$?
     set -e
     if [ "\$rc" = "3" ]; then

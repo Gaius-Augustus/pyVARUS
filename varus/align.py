@@ -18,6 +18,14 @@ is for species whose introns are shorter than HISAT2 can align: HISAT2 refuses
 any ``--alignIntronMin``. rustar sorts its own BAM and reads FASTQ only, so
 the batch FASTA is converted first.
 
+``varus run --max-intron-len`` caps the intron length of every aligner
+(HISAT2 ``--max-intronlen``, rustar ``--alignIntronMax`` and
+``--alignMatesGapMax``, minimap2 ``-G``). Without it each aligner keeps its
+own default: HISAT2 500,000, minimap2 200,000 and rustar 589,824
+(``(2^winBinNbits) * winAnchorDistNbins``). rustar searches that whole
+window for every read, which on a chromosome-level genome takes most of its
+run time.
+
 The output is ``<batch_dir>/Aligned.out.bam`` (coordinate-sorted), matching the
 filename the legacy controller already expects after its own post-conversion.
 """
@@ -43,6 +51,8 @@ ALIGNER_EXE = {"hisat2": "hisat2", "rustar": "rustar-aligner", "minimap2": "mini
 HISAT2_MIN_INTRON_LEN = 20
 # A --min-intron-len below 4 leaves no room for the two splice-site dinucleotides.
 SHORTEST_INTRON_LEN = 4
+# Smallest --max-intron-len: HISAT2's shortest intron.
+SHORTEST_MAX_INTRON_LEN = HISAT2_MIN_INTRON_LEN
 
 
 def check_min_intron_len(aligner: str, min_intron_len: int | None) -> None:
@@ -57,6 +67,20 @@ def check_min_intron_len(aligner: str, min_intron_len: int | None) -> None:
             f"HISAT2 cannot align introns shorter than {HISAT2_MIN_INTRON_LEN} bp "
             f"(--min-intron-len {min_intron_len}); use --aligner rustar, with an "
             "index from `varus index --aligner rustar`.")
+
+
+def check_max_intron_len(max_intron_len: int | None,
+                         min_intron_len: int | None = None) -> None:
+    """Raise ``ValueError`` if ``max_intron_len`` is below
+    :data:`SHORTEST_MAX_INTRON_LEN` or not greater than ``min_intron_len``."""
+    if max_intron_len is None:
+        return
+    if max_intron_len < SHORTEST_MAX_INTRON_LEN:
+        raise ValueError(f"--max-intron-len must be at least {SHORTEST_MAX_INTRON_LEN} "
+                         f"(got {max_intron_len})")
+    if min_intron_len is not None and max_intron_len <= min_intron_len:
+        raise ValueError(f"--max-intron-len {max_intron_len} must be greater than "
+                         f"--min-intron-len {min_intron_len}")
 
 
 @dataclass(frozen=True)
@@ -101,6 +125,7 @@ def align_batch_hisat2(
     sort_compression: int | None = 1,
     sort_threads: int | None = None,
     min_intron_len: int | None = None,
+    max_intron_len: int | None = None,
 ) -> AlignmentResult:
     """Align one batch with HISAT2; write a sorted BAM.
 
@@ -125,8 +150,11 @@ def align_batch_hisat2(
     min_intron_len
         HISAT2 ``--min-intronlen`` (its default is 20, which is also the
         smallest value it accepts). ``None`` leaves the default.
+    max_intron_len
+        HISAT2 ``--max-intronlen``. ``None`` leaves the default (500,000).
     """
     check_min_intron_len("hisat2", min_intron_len)
+    check_max_intron_len(max_intron_len, min_intron_len)
     _require(hisat2)
     _require(samtools)
     batch_dir.mkdir(parents=True, exist_ok=True)
@@ -148,6 +176,8 @@ def align_batch_hisat2(
     hisat_cmd += ["--mm", "--no-unal"]
     if min_intron_len is not None:
         hisat_cmd += ["--min-intronlen", str(int(min_intron_len))]
+    if max_intron_len is not None:
+        hisat_cmd += ["--max-intronlen", str(int(max_intron_len))]
     if r2 is None:
         hisat_cmd += ["-U", str(r1)]
     else:
@@ -282,6 +312,7 @@ def align_batch_rustar(
     sjdb: Path | None = None,
     sjdb_index: Path | None = None,
     min_intron_len: int | None = None,
+    max_intron_len: int | None = None,
     rustar: str = RUSTAR_EXE,
     sort_compression: int | None = 1,
 ) -> AlignmentResult:
@@ -312,6 +343,13 @@ def align_batch_rustar(
     min_intron_len
         ``--alignIntronMin``: a shorter reference gap is aligned as a
         deletion, not as an intron. ``None`` leaves rustar's default (21).
+    max_intron_len
+        ``--alignIntronMax`` and ``--alignMatesGapMax``: the longest intron
+        and the longest gap between the mates. ``None`` leaves rustar's
+        default (0: both up to 589,824 bp, the window it searches for every
+        read). On the chromosome-level *Stentor coeruleus* genome, 200,000
+        read pairs took 242 s with the default and 11 s with 20,000 (16
+        threads), with the same junctions up to 20 kb.
 
     The other options: ``--outSAMstrandField intronMotif`` adds the ``XS``
     strand tag that StringTie needs to spliced reads and drops reads whose
@@ -321,6 +359,7 @@ def align_batch_rustar(
     the HISAT2 path.
     """
     check_min_intron_len("rustar", min_intron_len)
+    check_max_intron_len(max_intron_len, min_intron_len)
     _require(rustar)
     batch_dir.mkdir(parents=True, exist_ok=True)
     bam_out = batch_dir / "Aligned.out.bam"
@@ -361,6 +400,9 @@ def align_batch_rustar(
             cmd += ["--outBAMcompression", str(int(sort_compression))]
         if min_intron_len is not None:
             cmd += ["--alignIntronMin", str(int(min_intron_len))]
+        if max_intron_len is not None:
+            cmd += ["--alignIntronMax", str(int(max_intron_len)),
+                    "--alignMatesGapMax", str(int(max_intron_len))]
 
         log.info("rustar-aligner%s -> %s", " (inserting junctions)" if save_to else "", bam_out)
         log.debug("rustar cmd: %s", " ".join(cmd))
@@ -491,6 +533,7 @@ def align_batch_minimap2(
     minimap2: str = "minimap2",
     samtools: str = "samtools",
     sort_threads: int | None = None,
+    max_intron_len: int | None = None,
 ) -> AlignmentResult:
     """Align one batch of long reads with minimap2; write a sorted BAM.
 
@@ -509,7 +552,10 @@ def align_batch_minimap2(
     junc_bed
         Optional BED12 of known junctions for minimap2 ``--junc-bed``. If
         absent, alignment proceeds without the hint, like the first batch.
+    max_intron_len
+        minimap2 ``-G``. ``None`` leaves the default of ``-x splice`` (200,000).
     """
+    check_max_intron_len(max_intron_len)
     if preset not in LONGREAD_PRESETS:
         raise ValueError(
             f"unknown long-read preset {preset!r}; "
@@ -526,6 +572,8 @@ def align_batch_minimap2(
         "-t", str(threads),
         *LONGREAD_PRESETS[preset],
     ]
+    if max_intron_len is not None:
+        mm2_cmd += ["-G", str(int(max_intron_len))]
     if junc_bed is not None and junc_bed.is_file():
         mm2_cmd += ["--junc-bed", str(junc_bed)]
     split = minimap2_split_prefix(index, batch_dir / "minimap2.split")

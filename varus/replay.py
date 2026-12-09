@@ -4,9 +4,9 @@ Reads ``VARUS.manifest.tsv`` and ``VARUS.splicedb.log.gz`` (see
 :mod:`varus.provenance`), downloads the same spot ranges from SRA again,
 aligns each batch against the splice-site DB version it was aligned with in
 the original run, with the aligner (HISAT2, rustar or minimap2), the
-``--min-intron-len`` and the aligner thread count of the original run (HISAT2
-2.2 places some reads differently with a different ``-p``), and merges the
-batch BAMs into ``VARUS.bam``.
+``--min-intron-len``, the ``--max-intron-len`` and the aligner thread count of
+the original run (HISAT2 2.2 places some reads differently with a different
+``-p``), and merges the batch BAMs into ``VARUS.bam``.
 
 No sampling happens: the batches are fixed by the manifest. The result
 holds the same alignments as the original BAM as long as SRA still serves
@@ -150,11 +150,11 @@ def _check_versions(header: dict) -> None:
                         "differ slightly", exe, want, have)
 
 
-def _short_read_setup(cfg: ReplayConfig, header: dict):
-    """``(aligner, min_intron_len)`` of a short-read run, from the manifest.
+def _short_read_setup(cfg: ReplayConfig, header: dict) -> str:
+    """The aligner of a short-read run, from the manifest.
 
-    Manifests written before pyVARUS could align with rustar have neither
-    key: HISAT2 with its default intron length.
+    Manifests written before pyVARUS could align with rustar have no
+    ``aligner`` key: HISAT2.
     """
     aligner = header.get("aligner") or "hisat2"
     if aligner not in SHORT_READ_ALIGNERS:
@@ -165,11 +165,13 @@ def _short_read_setup(cfg: ReplayConfig, header: dict):
             f"{cfg.index} is not a rustar index directory. The original run aligned "
             "with rustar; build the index with `varus index --aligner rustar` and "
             "pass its directory (.../rustaridx) as --index.")
-    return aligner, _min_intron_len(header)
+    return aligner
 
 
-def _min_intron_len(header: dict) -> Optional[int]:
-    val = header.get("min_intron_len", "")
+def _intron_len(header: dict, key: str) -> Optional[int]:
+    """``min_intron_len`` or ``max_intron_len`` of the run; None if the run
+    did not set it or its manifest has no such key (the aligner's default)."""
+    val = header.get(key, "")
     try:
         return int(val) if val != "" else None
     except ValueError:
@@ -194,9 +196,9 @@ def replay(cfg: ReplayConfig) -> int:
 
     _check_genome(cfg, header)
     _check_versions(header)
-    aligner, min_intron_len = (
-        ("minimap2", _min_intron_len(header)) if longreads
-        else _short_read_setup(cfg, header))
+    aligner = "minimap2" if longreads else _short_read_setup(cfg, header)
+    min_intron_len = _intron_len(header, "min_intron_len")
+    max_intron_len = _intron_len(header, "max_intron_len")
     rustar = aligner == "rustar"
     db_name = ("intronDB.junc.bed" if longreads
                else "intronDB.sjdb.tsv" if rustar else "intronDB.splice_sites")
@@ -252,6 +254,7 @@ def replay(cfg: ReplayConfig) -> int:
                         reads=paths.r1, index=cfg.index, batch_dir=paths.batch_dir,
                         threads=r["align_threads"], preset=r["preset"] or "pacbio",
                         junc_bed=db, sort_threads=_sort_threads(cfg.threads),
+                        max_intron_len=max_intron_len,
                     )
                     uniq = count_minimap2_quality(res.bam, min_mapq=min_mapq)["uniq_pct"]
                 else:
@@ -265,6 +268,7 @@ def replay(cfg: ReplayConfig) -> int:
                             r1=paths.r1, r2=paths.r2, index_dir=cfg.index,
                             batch_dir=paths.batch_dir, threads=r["align_threads"],
                             sjdb=db, sjdb_index=sjdb_index, min_intron_len=min_intron_len,
+                            max_intron_len=max_intron_len,
                         )
                         prune_sjdb_indexes(sjdb_root, keep=sjdb_index)
                         uniq = parse_star_log(res.log, batch_size=spots)["uniq_pct"]
@@ -273,7 +277,7 @@ def replay(cfg: ReplayConfig) -> int:
                             r1=paths.r1, r2=paths.r2, index_prefix=cfg.index,
                             batch_dir=paths.batch_dir, threads=r["align_threads"],
                             intron_db=db, sort_threads=_sort_threads(cfg.threads),
-                            min_intron_len=min_intron_len,
+                            min_intron_len=min_intron_len, max_intron_len=max_intron_len,
                         )
                         uniq = parse_hisat2_log(res.log, batch_size=spots)["uniq_pct"]
             except RuntimeError as e:
@@ -328,7 +332,8 @@ def _assemble(cfg: ReplayConfig, header: dict, bam: Path, longreads: bool) -> in
     threads = int(header.get("stringtie_threads") or cfg.threads)
     try:
         got = assemble_bam(bam, cfg.genome, cfg.outdir, longreads=longreads, threads=threads,
-                           min_intron_len=_min_intron_len(header))
+                           min_intron_len=_intron_len(header, "min_intron_len"),
+                           max_intron_len=_intron_len(header, "max_intron_len"))
     except (RuntimeError, OSError, ValueError) as e:
         log.error("Assembly of %s failed: %s", bam, e)
         return EXIT_ASSEMBLY_FAILED
